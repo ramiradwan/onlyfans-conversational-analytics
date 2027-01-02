@@ -151,7 +151,7 @@ function storageArea(values) {
       ));
     },
     set(update, callback) {
-      Object.assign(values, structuredClone(update));
+      Object.assign(values, JSON.parse(JSON.stringify(update)));
       callback?.();
     },
   };
@@ -236,6 +236,178 @@ test('an unknown navigation observation clears current capture authority until f
   await dispatch(h.internalListeners[0], update('creator-a', PAGE_EPOCH_C), CONTENT_SENDER);
   assert.equal(await h.bridge.currentAccountId(), 'creator-a');
 });
+
+const openTab = (h, id, kind = {}) => ({ ...h.sender, tab: { id, ...kind }, documentId: `document-${id}` });
+const restarted = h => {
+  h.identity.unregister();
+  const cold = createProvisioningIdentityBridge({ chromeApi: h.chromeApi, currentConsent: () => h.consent });
+  cold.register();
+  return cold;
+};
+
+test('what a tab says comes from its own page until it loads again', async () => {
+  const h = identityNavigation(), at = Date.now() - 1000;
+  const says = async () => [...(await h.identity.signedIn()).tabs].map(([id, tab]) => [id, tab.says, tab.endedAt]);
+  assert.deepEqual(await h.identity.signedIn(), { accountId: null, tabs: new Map() });
+  await h.confirm(null, openTab(h, 1), { answered_at: at });
+  await h.reset(openTab(h, 2), { answered_at: at });
+  await h.reset(openTab(h, 3), { prior_account_id: 'synthetic-creator' });
+  await h.confirm(null, openTab(h, 4, { incognito: true }), { answered_at: at });
+  assert.deepEqual(await says(), [[1, 'nobody', at], [2, null, undefined]], 'a page that waits or is private says nothing');
+  await h.confirm('synthetic-creator', openTab(h, 5), { answered_at: at + 1 });
+  assert.deepEqual((await says()).toSorted(), [[1, null, at], [2, null, undefined], [5, 'account', undefined]]);
+  h.chromeApi.tabs.onUpdated.emit(5, { status: 'loading' });
+  assert.deepEqual((await says()).toSorted(), [[1, 'nobody', at], [2, null, undefined]]);
+  h.identity.unregister();
+});
+
+const against = {
+  nobody: (h, at, prior) => h.confirm(null, openTab(h, 18), { answered_at: at, prior_account_id: prior }),
+  // With an earlier name and without a time the page would only wait for its account.
+  reset: (h, at, prior) => h.reset(openTab(h, 18), { answered_at: at, prior_account_id: at && prior }),
+  // Another page says that nobody is signed in and is closed again.
+  async ended(h, at, prior) {
+    await h.confirm(prior, openTab(h, 18), { answered_at: at && at - 1 });
+    await h.confirm(null, openTab(h, 20), { answered_at: at });
+    h.chromeApi.tabs.onRemoved.emit(20);
+  },
+};
+for (const kind of Object.keys(against)) for (const restart of [false, true]) {
+  test(`only a later name gets past a page that speaks against the account, ${kind}${restart ? ', after a restart' : ''}`, async () => {
+    const at = Date.now() - 1000;
+    for (const [label, answered, sent, prior, known] of [
+      ['later', at, at + 1, 'synthetic-creator', true],
+      ['from before, but arriving after it', at, at - 1, 'synthetic-creator', false],
+      ['at the moment it arrived', at, at, 'synthetic-creator', true],
+      ['later, on a page that named another account', at, at + 1, 'synthetic-other', false],
+      ['without a time', at, undefined, 'synthetic-creator', false],
+      ['against an answer without a time', undefined, at + 1, 'synthetic-creator', false],
+      ['from a time that has not come', at, Date.now() + 60_000, 'synthetic-creator', false],
+    ]) {
+      const h = identityNavigation();
+      await against[kind](h, answered, prior);
+      let identity = restart ? restarted(h) : h.identity;
+      await h.confirm('synthetic-creator', openTab(h, 19), { answered_at: sent });
+      const expected = known ? 'synthetic-creator' : null;
+      assert.equal(await identity.currentAccountId(), expected, label);
+      assert.equal((await identity.signedIn()).accountId, expected, label);
+      identity.unregister();
+    }
+  });
+}
+
+test('a later answer against the account takes it away, and a later name gives it back', async () => {
+  const h = identityNavigation(), at = Date.now() - 1000;
+  const known = () => h.identity.currentAccountId();
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: at });
+  await h.reset(openTab(h, 19), { answered_at: at + 1 });
+  assert.equal(await known(), null, 'an error on another tab');
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: at + 2 });
+  assert.equal(await known(), 'synthetic-creator');
+  await h.confirm(null, openTab(h, 19), { answered_at: at + 1 });
+  assert.equal(await known(), 'synthetic-creator', 'an older sign-out that arrives late');
+  await h.confirm(null, openTab(h, 20, { incognito: true }), { answered_at: at + 3 });
+  assert.equal(await known(), null, 'a private window has its own sign-in');
+  h.chromeApi.tabs.onRemoved.emit(20);
+  await h.confirm(null, openTab(h, 19), { answered_at: at + 4 });
+  assert.equal(await known(), null);
+  await h.confirm('synthetic-other', openTab(h, 20), { answered_at: at + 5 });
+  assert.equal(await known(), null, 'two names');
+  h.identity.unregister();
+});
+
+test('a refusal is announced once it is stored, also without its page', async () => {
+  const h = identityNavigation(), at = Date.now() - 1000, seen = [];
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: at });
+  h.identity.onAccountChange(() => { void h.identity.currentAccountId().then(account => seen.push(account)); });
+  const refusal = h.reset(openTab(h, 19), { answered_at: at + 1, signed_out: true });
+  h.chromeApi.tabs.onRemoved.emit(19);
+  await refusal; await tick();
+  assert.equal(seen.at(-1), null);
+  h.identity.unregister();
+});
+
+test('a sign-out ends the other pages also after the clock was set back', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = identityNavigation();
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: 1_000_000 });
+  t.mock.timers.setTime(500_000);
+  await h.confirm(null, openTab(h, 19), { answered_at: 500_000 });
+  assert.equal(await h.identity.contextFor(openTab(h, 18)), null, 'nothing more is read from it');
+  h.identity.unregister();
+});
+
+test('a later name counts after the ended page has left its tab', async () => {
+  const h = identityNavigation(), at = Date.now() - 1000;
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: at });
+  await h.confirm(null, openTab(h, 19), { answered_at: at + 1 });
+  h.chromeApi.tabs.onUpdated.emit(18, { status: 'loading' });
+  await h.confirm('synthetic-creator', openTab(h, 19), { answered_at: at + 2 });
+  assert.equal(await h.identity.currentAccountId(), 'synthetic-creator');
+  h.identity.unregister();
+});
+
+test('an ended page that names the account again can lose it again', async () => {
+  const h = identityNavigation(), at = Date.now() - 1000;
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: at });
+  await h.confirm(null, openTab(h, 19), { answered_at: at + 1 });
+  await h.reset(openTab(h, 18), { prior_account_id: 'synthetic-creator' });
+  const { contexts } = h.session[PROVISIONING_IDENTITY_STORAGE_KEY];
+  assert.equal(contexts.find(context => context.tab_id === 18).identity_conflict, true, 'the page only waits, its end stays on record');
+  await h.confirm('synthetic-creator', openTab(h, 18), { answered_at: at + 2 });
+  assert.equal(await h.identity.currentAccountId(), 'synthetic-creator');
+  await h.reset(openTab(h, 18), { answered_at: at + 3 });
+  assert.equal(await h.identity.currentAccountId(), null);
+  h.identity.unregister();
+});
+
+const shownAgain = (prior = 'synthetic-creator', epoch = PAGE_EPOCH_B) => ({
+  type: 'ofca.provisioning.identity.reset', version: 1, page_epoch: epoch, prior_account_id: prior });
+const shownTab = h => ({ ...h.sender, tab: { id: 18 }, documentId: 'shown-document' });
+
+test('a page shown again leaves the account another page named and confirms nothing itself', async () => {
+  const h = identityNavigation(), shown = shownTab(h);
+  await h.confirm(); await h.confirm('synthetic-creator', shown);
+  assert.deepEqual(await h.dispatch(shownAgain(), shown), { ok: true });
+  assert.equal(await h.identity.currentAccountId(), 'synthetic-creator');
+  assert.deepEqual([...(await h.identity.signedIn()).tabs.keys()], [17], 'the page shown again has not answered');
+  const context = await h.identity.contextFor(shown);
+  assert.equal(context.observed_platform_id, null);
+  assert.throws(() => assertCaptureContext({ sender: shown, extensionId: h.chromeApi.runtime.id, context,
+    configuration: { creator_account_id: 'synthetic-account', history_acquisition: {
+      authorized_platform_creator_id: 'synthetic-creator' } }, boundCreatorAccountId: 'synthetic-account',
+    observation: { creator_platform_user_id: 'synthetic-creator', page_epoch: PAGE_EPOCH_B },
+    consent: h.consent, delivery: { consent_epoch: h.consent.consent_epoch } }), { code: 'account_mismatch' });
+  h.identity.unregister();
+  const cold = createProvisioningIdentityBridge({ chromeApi: h.chromeApi, currentConsent: () => h.consent });
+  cold.register();
+  assert.equal(await cold.currentAccountId(), 'synthetic-creator', 'the stored context keeps the difference');
+  h.chromeApi.tabs.onRemoved.emit(17); await tick();
+  assert.equal(await cold.currentAccountId(), null, 'an earlier account is never confirmed by the page itself');
+  assert.deepEqual(await cold.signedIn(), { accountId: null, tabs: new Map() });
+  await h.confirm('synthetic-creator', shown);
+  assert.equal(await cold.currentAccountId(), 'synthetic-creator');
+  cold.unregister();
+});
+
+for (const kind of ['reset', 'signed out', 'another account before', 'another account now', 'damaged record']) {
+  test('a page that gives any other answer still blocks the account, ' + kind, async () => {
+    const h = identityNavigation(), shown = shownTab(h);
+    await h.confirm(); await h.dispatch(shownAgain(), shown);
+    assert.equal(await h.identity.currentAccountId(), 'synthetic-creator');
+    if (kind === 'reset') await h.reset(shown);
+    if (kind === 'signed out') await h.confirm(null, shown);
+    if (kind === 'another account before') await h.dispatch(shownAgain('synthetic-other', PAGE_EPOCH_C), shown);
+    if (kind === 'another account now') await h.confirm('synthetic-other', shown);
+    if (kind === 'damaged record') {
+      assert.equal(await h.dispatch(shownAgain('', PAGE_EPOCH_C), shown), undefined);
+      const { contexts } = h.session[PROVISIONING_IDENTITY_STORAGE_KEY];
+      contexts[0].prior_account_id = 'synthetic-creator';
+    }
+    assert.equal(await h.identity.currentAccountId(), null);
+    h.identity.unregister();
+  });
+}
 
 test('profile labels share document and consent fences and never establish identity', async () => {
   const h = bridgeHarness();
@@ -354,7 +526,9 @@ test('hooked identity responses bind the observed account to the current documen
     page_epoch: PAGE_EPOCH_B,
     observed_platform_id: 'creator-from-platform',
     consent_epoch: CONSENT.consent_epoch,
+    answered_at: observedPosts[0].message.answered_at,
   });
+  assert.ok(observedPosts[0].message.answered_at <= Date.now());
 
   identityBody = { user: null };
   await pageWindow.fetch('/api2/v2/init');
@@ -696,20 +870,14 @@ test('I5 I6: different frame, document or consent cannot restore a fenced confir
 
 for (const entry of workerEntries) {
   test(`${entry} signals account changes without closing the channel on every document fence`, async () => {
-    const { observations, accountChange, authorityInvalidated, chrome } = await workerFixture(entry);
+    const { observations, accountChange, answer } = await workerFixture(entry);
     const before = observations.notifications;
     accountChange.emit();
     assert.ok(observations.notifications > before);
+    assert.deepEqual(observations.kept, []);
+    for (const account of ['creator-a', null]) answer.emit(account);
+    assert.deepEqual(observations.kept, ['creator-a', null], 'the connection follows the answers of the pages');
     assert.equal(observations.invalidations, 0);
-    authorityInvalidated.emit();
-    if (entry === 'background-read-only.mts') {
-      assert.equal(observations.invalidations, 0);
-      chrome.runtime.onMessage.emit(update('creator-a'), CONTENT_SENDER);
-      chrome.runtime.onMessage.emit(update('creator-a', PAGE_EPOCH_B), CONTENT_SENDER);
-      assert.equal(observations.invalidations, 0);
-      chrome.runtime.onMessage.emit(update('creator-b', PAGE_EPOCH_C), CONTENT_SENDER);
-    }
-    assert.equal(observations.invalidations, 1);
   });
 }
 

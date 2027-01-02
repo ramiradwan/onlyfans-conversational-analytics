@@ -136,7 +136,7 @@ for (const id of ['pairing_required', 'activation_required', 'full_ready', 'desk
 // Both buttons of the desktop card, driven by the journey that the page derives for a pairing state.
 async function desktopButtons(options) {
   const full = structuredClone(model);
-  full.status = { consent: { mode: 'full' }, phase: 'identity', onlyfans_permission: true, local_service_permission: true };
+  full.status = { consent: { mode: 'full' }, phase: 'identity', observer: { account: 'known' }, onlyfans_permission: true, local_service_permission: true };
   const input = { status: full.status, desktopRuntimeReachable: false, desktopDownloadAvailable: Boolean(options.download) };
   const journey = state => deriveCustomerJourney({ ...input, pairing: { state } }, { setup: true });
   const run = await initialize(storage(), record, null, { ...options, model: full, journey: journey('unpaired') });

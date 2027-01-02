@@ -20,6 +20,7 @@ type Entry = {
   pairingPending: boolean; pairingCompleted: boolean; payload: Payload | null; context: Admission | null;
   last: string | null; lastOpen: number; authSession: AuthenticationTaskSession | null;
   timer?: ReturnType<typeof setTimeout>; unsubscribe: (() => void) | null;
+  accountTimer?: ReturnType<typeof setTimeout>; accountDue?: boolean;
 };
 type Attached = Entry & { payload: Payload; context: Admission };
 function attached(entry: Entry): asserts entry is Attached {
@@ -56,6 +57,8 @@ export function closeEndedHelper(generation: string) {
   return true;
 }
 export const ENDED_HELPER_GRACE_MS = 5000;
+// A helper that has no state after 5 seconds offers the extension's setup instead.
+export const FIRST_STATE_MS = 4000;
 // A waiting port never outlives the waiting window it asked for.
 export const WAITING_PORT_MS = 60000;
 // A preparing helper's port lasts as long as the helper waits for its ceremony.
@@ -73,9 +76,9 @@ function samePrepared(prepared: Payload, payload: Payload) {
 const NO_STAGES = Object.freeze({ begin() {}, mark() {}, flush() {} });
 
 export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, companion, authentication,
-  onPaired = async () => {}, changeSources = [], now = Date.now, endedGraceMs = ENDED_HELPER_GRACE_MS, stages = NO_STAGES }: {
+  onPaired = async () => {}, awaitsAccount = () => false, changeSources = [], now = Date.now, endedGraceMs = ENDED_HELPER_GRACE_MS, stages = NO_STAGES }: {
     chromeApi?: typeof chrome; owner: BrowserTaskOwner; companion: CompanionClient; authentication: BrowserAuth;
-    onPaired?: () => Promise<unknown>; now?: () => number; endedGraceMs?: number;
+    onPaired?: () => Promise<unknown>; awaitsAccount?: () => boolean; now?: () => number; endedGraceMs?: number;
     changeSources?: Array<((notify: () => void) => () => unknown) & { label?: string }>;
     stages?: { begin: typeof stageBegin; mark: typeof stageMark; flush: typeof stageFlush };
   }) {
@@ -90,7 +93,7 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
   // Releases the task and its owner state. The port may stay open briefly for the helper's close.
   const release = (entry: Entry) => {
     if (entry.released) return;
-    entry.released = true; clearTimeout(entry.timer);
+    entry.released = true; clearTimeout(entry.timer); clearTimeout(entry.accountTimer);
     if (entry.payload && tasks.get(entry.payload.task.task_id) === entry) tasks.delete(entry.payload.task.task_id);
     entry.unsubscribe?.(); entry.controller.abort(); companion.cancelFor(entry);
     const session = entry.authSession; entry.authSession = null;
@@ -162,6 +165,11 @@ export function registerDesktopPort({ chromeApi = globalThis.chrome, owner, comp
     if (version !== changes) return;
     if (!isObservation(observation)) throw Error('unavailable');
     const encoded = JSON.stringify(observation);
+    if (encoded !== entry.last && observation.state === 'needs-account' && !entry.accountDue && awaitsAccount()) {
+      // The helper keeps the state it shows. Its first state has to arrive in time.
+      if (entry.last === null) entry.accountTimer ??= setTimeout(() => { entry.accountDue = true; changed('account'); }, FIRST_STATE_MS);
+      return;
+    }
     if (encoded !== entry.last) {
       entry.last = encoded;
       entry.authSession?.invalidate();

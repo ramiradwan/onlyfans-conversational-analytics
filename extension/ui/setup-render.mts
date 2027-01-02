@@ -6,7 +6,7 @@ import {
   hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, connectionLabel, tabClosed,
   isPreview, type Journey,
 } from './presentation.mts';
-import { desktopSetup } from '../runtime/customer-journey.mts';
+import { accountSetup, asksForAccount, desktopSetup } from '../runtime/customer-journey.mts';
 import { hasPreviewActivity } from './setup-requirement.mts';
 import { previewDays } from './preview-counts.mts';
 import type { LaunchState } from './desktop-launch.mts';
@@ -64,10 +64,13 @@ function alternateDesktopMessage(journey: Journey | null) {
   if (journey?.id === 'desktop_update_needed') {
     return { title: desktopSetup.waiting.title, body: desktopSetup.failed.body, connection: desktopSetup.unconfirmed.title };
   }
-  if (journey?.id === 'desktop_app_needed') return { ...desktopSetup.unconfirmed, connection: '' };
+  if (journey?.id === 'desktop_app_needed') return { title: accountSetup.unread.title, body: desktopSetup.unconfirmed.body, connection: '' };
   if ((journey?.id === 'desktop_app_unavailable' || journey?.id === 'full_unavailable')
     && journey.body && journey.primaryAction !== 'open_creator_account') {
-    return { ...desktopSetup.needed, connection: 'Not connected' };
+    return { title: accountSetup.unread.title, body: desktopSetup.needed.body, connection: 'Not connected' };
+  }
+  if (asksForAccount(journey) || journey?.title === desktopSetup.waiting.title) {
+    return { title: accountSetup.unread.title, body: desktopSetup.needed.body, connection: '' };
   }
   return null;
 }
@@ -82,6 +85,7 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   const launchUnconfirmed = launch === 'unconfirmed' && (!journey || journey.id === 'desktop_app_needed');
   const fullReady = journey?.id === 'full_ready';
   const openOnlyFans = journey?.primaryAction === 'open_creator_account';
+  const openingTab = journey?.title === accountSetup.waiting.title;
   const status = passiveConnection ? '' : opening ? 'Waiting for the desktop app…'
     : launch === 'adopted' && !journey ? 'The desktop app has this browser’s setup request. Continue there.'
       : launchUnconfirmed ? 'Connection not confirmed' : '';
@@ -106,7 +110,7 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   text('desktop-launch-message', status);
   element('desktop-launch-mark').dataset.icon = opening ? 'pending' : launchUnconfirmed ? 'attention' : 'done';
   show('desktop-launch-status', Boolean(status));
-  const desktopResources = !passiveConnection && !fullReady && !openOnlyFans && !compare && !model.desktopRuntimeReachable;
+  const desktopResources = !passiveConnection && !fullReady && !compare && !model.desktopRuntimeReachable;
   show('desktop-setup-code', desktopResources && !manualAction && !model.pairing?.desktop_control);
   text('desktop-comparison-code', compare ? `${comparison.slice(0, 3)} ${comparison.slice(3)}` : '');
   show('desktop-comparison-code', Boolean(compare));
@@ -117,7 +121,7 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
     action: manualAction ?? (openOnlyFans ? 'open_creator_account' : 'open_desktop'),
     label: manualAction ? manualLabels[manualAction] : desktopLabel,
     visible: !passiveConnection,
-    locked: opening || (!manualAction && !openOnlyFans && !workspace.snapshot),
+    locked: opening || openingTab || (!manualAction && !openOnlyFans && !workspace.snapshot),
   };
   const download = {
     action: 'install_desktop',
@@ -135,6 +139,10 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
     show(id, button.visible);
     page.lock(id, button.locked);
   }
+  // Without an account the app is not the next step, and while our tab loads there is nothing to
+  // press. These rows keep their place, because the next state can need them.
+  for (const id of ['desktop-setup-code', 'download-desktop']) element(id).classList.toggle('reserved-empty', openOnlyFans || openingTab);
+  element('open-desktop').classList.toggle('reserved-empty', openingTab);
 }
 
 function renderFullStatus(model: ReadyModel, task: SetupTask) {
@@ -149,7 +157,8 @@ function renderFullStatus(model: ReadyModel, task: SetupTask) {
   text('desktop-status', connection === task.journey.title ? '' : connection);
   const closed = full && tabClosed(status);
   show('full-tab', closed);
-  show('reopen-full-tab', closed);
+  // The main button already opens OnlyFans while the account is missing.
+  show('reopen-full-tab', closed && task.journey.primaryAction !== 'open_creator_account');
   show('desktop-control-note', controlled);
   text('desktop-control-note', full ? 'Pause in the desktop app.' : 'Resume in the desktop app.');
   show('pause-full', full && local);
@@ -226,7 +235,9 @@ function renderJourneyActions(model: ReadyModel, task: SetupTask) {
   const { status, legal } = model;
   const { journey: currentJourney, browserAccessReady } = task;
   const preview = isPreview(status) && task.view === 'journey' && !browserAccessReady;
-  const icon = ['paused', 'analytics_off'].includes(currentJourney.id) ? 'pause' : toneIcon(currentJourney.tone, 'info');
+  const openingTab = currentJourney.title === accountSetup.waiting.title;
+  const icon = ['paused', 'analytics_off'].includes(currentJourney.id) ? 'pause'
+    : currentJourney.primaryAction === 'open_creator_account' ? 'browser' : toneIcon(currentJourney.tone, 'info');
   element('journey-icon-mark').dataset.icon = icon;
   const card = element('journey-card');
   card.dataset.tone = currentJourney.tone;
@@ -246,6 +257,12 @@ function renderJourneyActions(model: ReadyModel, task: SetupTask) {
     show(id, Boolean(action) && action !== 'pair' && action !== 'cancel_pairing'
       && (action !== 'resume' || canControlCapture(model)));
   }
+  // The account can become known, or be missed, while the page is open. Every state has the same height.
+  const account = asksForAccount(currentJourney);
+  element('journey-title').dataset.alternate = account || browserAccessReady ? accountSetup.unread.title : '';
+  element('journey-body').dataset.alternate = account || browserAccessReady ? accountSetup.missing.body : '';
+  if (openingTab) show('journey-primary', true);
+  element('journey-primary').classList.toggle('reserved-empty', openingTab);
   if (browserAccessReady) {
     text('journey-title', 'Browser access is ready'); text('journey-badge', '');
     text('journey-body', 'Continue in the desktop app.'); element('journey-icon-mark').dataset.icon = 'done';

@@ -13,7 +13,7 @@ import {
 } from '../contracts/browser.mts';
 import type { ControlIdentity, CaptureCommand } from '../contracts/capture-control.mts';
 import { CAPTURE_STATE_QUERY_TYPE, isPreviewEnvelope } from '../capture/envelopes.mts';
-import type { ProvisioningIdentityBridge } from '../transport/provisioning-identity.mts';
+import type { ProvisioningIdentityBridge, SignedIn } from '../transport/provisioning-identity.mts';
 import type { ActivationEvidenceStore } from './activation-evidence.mts';
 import type { LegalConsentAuthorization } from './legal-consent-authorization.mts';
 import type { PreviewMetricsStore } from './preview-metrics.mts';
@@ -48,7 +48,8 @@ export interface ConsentControllerOptions {
   chromeApi?: typeof chrome;
   runtime: Runtime;
   adapter: BindingAdapter;
-  provisioningIdentityBridge: Pick<ProvisioningIdentityBridge, 'register' | 'clearContexts'>;
+  provisioningIdentityBridge: Pick<ProvisioningIdentityBridge, 'register' | 'clearContexts'>
+    & Partial<Pick<ProvisioningIdentityBridge, 'signedIn' | 'onAccountChange'>>;
   previewMetrics: Pick<PreviewMetricsStore, 'record' | 'summary' | 'clear' | 'prune' | 'drain'>;
   clearLocalData: () => Promise<unknown>;
   activeModeAuthorization: Pick<LegalConsentAuthorization, 'authorizeTransition' | 'authorizeResume' | 'reconcileActiveMode'>;
@@ -182,7 +183,8 @@ export class ConsentController {
     this.legalScope = legalScope;
     this.controlQueue = controlQueue;
     this.activationEvidenceStore = activationEvidenceStore;
-    this.observer = new DocumentObserverCoordinator({ chromeApi, scheduler, changed: () => this.changed() });
+    this.observer = new DocumentObserverCoordinator({ chromeApi, scheduler, changed: () => this.changed(),
+      signedIn: provisioningIdentityBridge.signedIn });
     this.attachment = new ContentAttachment(chromeApi, scheduler, this.observer);
     this.lifecycle = new ConsentRuntime({
       runtime, adapter, scheduler, hasSavedPairing, controlQueue,
@@ -207,7 +209,10 @@ export class ConsentController {
           const confirmed = async () => !this.deletionPending && this.state.mode === 'full'
             && await this.adapter.readingConfirmed?.() === true;
           // An alarm can start a fresh worker. The opening includes the app's acknowledgment.
-          if (this.phase === 'identity' && !this.deletionPending && !await confirmed()) await this.adapter.ensureControl?.();
+          // The tabs are checked also while the app is closed.
+          if (this.phase === 'identity' && !this.deletionPending && !await confirmed()) {
+            await this.adapter.ensureControl?.().catch(() => undefined);
+          }
           await this.observer.reconcileTabs(confirmed);
         }).catch(() => undefined);
         requestReport(runtime, { periodic: true });
@@ -226,6 +231,7 @@ export class ConsentController {
   register() {
     if (this.registered) return;
     this.provisioningIdentityBridge.register();
+    this.provisioningIdentityBridge.onAccountChange?.(() => this.observer.identityChanged());
     this.observer.start();
     this.chromeApi.runtime.onMessage.addListener(this.messageListener);
     this.chromeApi.storage.onChanged?.addListener(this.storageListener);
@@ -617,24 +623,25 @@ export class ConsentController {
     return this.controlQueue.run(() => this.#statusLocked());
   }
 
-  #permissions() {
+  #reads() {
     return Promise.all([
       this.attachment.hasPermission(),
       this.chromeApi.permissions.contains({ permissions: ['webRequest'] }),
+      this.provisioningIdentityBridge.signedIn?.(),
     ]);
   }
 
-  #projectStatus([site, history]: [boolean, boolean]) {
-    return projectAuthorizationStatus(this, site, history, this.isConnected(), this.runtimeSummary());
+  #projectStatus([site, history, signedIn]: [boolean, boolean, SignedIn | undefined]) {
+    return projectAuthorizationStatus(this, site, history, signedIn, this.isConnected(), this.runtimeSummary());
   }
 
   async #authorizationStatusLocked() {
-    return this.#projectStatus(await this.#permissions());
+    return this.#projectStatus(await this.#reads());
   }
 
   async #statusLocked(): Promise<ConsentStatus> {
-    const [preview, permissions] = await Promise.all([this.previewMetrics.summary(), this.#permissions()]);
-    return { ...this.#projectStatus(permissions), preview, capture_control_owner: this.captureControlOwner(),
+    const [preview, reads] = await Promise.all([this.previewMetrics.summary(), this.#reads()]);
+    return { ...this.#projectStatus(reads), preview, capture_control_owner: this.captureControlOwner(),
       ...(this.revocationIncomplete && { revocation_incomplete: true }) };
   }
 
@@ -708,7 +715,7 @@ export class ConsentController {
       return false;
     }
     if (message.type === OBSERVER_REOPEN_TYPE && Object.keys(message).length === 1) {
-      void this.initialize().then(() => this.observer.openPin()).then(() => this.status()).then(
+      void this.initialize().then(() => this.observer.openPin(true)).then(() => this.status()).then(
         (status) => sendResponse({ ok: true, status }),
         () => sendResponse({ ok: false, code: 'attachment_unavailable' }),
       );

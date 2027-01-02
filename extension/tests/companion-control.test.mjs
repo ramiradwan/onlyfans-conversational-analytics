@@ -123,6 +123,17 @@ test('a paused Full extension holds one authenticated control-only session', asy
   assert.equal(h.client.captureControlOwner(), 'unknown');
 });
 
+test('a sign-out closes the control session too', async () => {
+  const h = harness();
+  h.client.reportSurface(SURFACE);
+  await h.client.ensureControl();
+  h.client.keepFor(ACCOUNT);
+  assert.equal(h.client.controlReady(), true);
+  h.client.keepFor(null);
+  assert.equal(h.channels[0].closed, true);
+  assert.equal(h.client.controlReady(), false);
+});
+
 test('paused tasks stay on the pinned control channel and reconnect never repeats them', async () => {
   const deliveries = [];
   const h = harness({ onBrowserTask: async (payload, controls) => {

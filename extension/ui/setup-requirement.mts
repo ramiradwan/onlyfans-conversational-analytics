@@ -1,6 +1,7 @@
 import type { ActiveMode } from '../runtime/consent-state.mts';
 import type { Journey } from './presentation.mts';
 import type { SurfaceModel } from './surface-client.mts';
+import { asksForAccount } from '../runtime/customer-journey.mts';
 
 export type SetupView = 'desktop' | 'start' | 'consent' | 'access' | 'journey';
 
@@ -23,7 +24,7 @@ export function setupRequirement({ model, view, selected, journey }: {
     case 'desktop_app_unavailable': return 'desktop-connection';
     case 'setup_incomplete':
       if (status?.phase === 'permission_required') return 'site-access';
-      if (pairing.state === 'setup_incomplete') return 'creator-account';
+      if (asksForAccount(journey)) return 'creator-account';
       return 'extension-connection';
     case 'pairing_required':
     case 'pairing_failed':

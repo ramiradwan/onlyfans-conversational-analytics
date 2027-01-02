@@ -554,17 +554,19 @@ body[data-surface="options"] footer .options-state > a { grid-area: 1 / 1; }
 body[data-surface="options"] header { margin-bottom: 0; }
 body[data-surface="options"] .reserved-notice { margin-bottom: 4px; }
 main:not([data-permission-handoff="true"]) #history-settings { display: none; }
-.desktop-action { flex-grow: 1; display: grid; align-items: center; justify-items: end; max-width: 100%; }
-.desktop-action > * { grid-area: 1 / 1; }
-#desktop-guidance { margin: 0; overflow-wrap: anywhere; }
-#open-dashboard:not([data-locked="true"]) + #desktop-guidance:has(#brain-status:not(:empty)) {
-  grid-area: 2 / 1;
-  margin-top: var(--dipsy-space-unit);
-}
-#desktop-guidance:has(#brain-status:empty) { visibility: hidden; }
+/* The sentence stands beside the button. In a narrow window it ends on the line below the button. Without the button it
+   may take that place too, so the row has room for both in every state. */
+.desktop-action { flex: 1 1 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--dipsy-space-unit); align-items: center; }
+.desktop-action > #open-dashboard { grid-area: 1 / 2; }
+body[data-surface="options"] #desktop-guidance { display: contents; }
+#desktop-guidance > span { text-align: end; overflow-wrap: anywhere; }
+#open-dashboard[data-locked="true"] + #desktop-guidance > #brain-status { grid-column: 1 / -1; }
 #connection .section-heading { align-items: center; }
-@media (max-width: 32em) {
-  .desktop-action { justify-items: start; }
+@media (max-width: 36em) {
+  .desktop-action { flex-basis: 100%; grid-template-columns: minmax(0, 1fr); }
+  .desktop-action > #open-dashboard { grid-area: 1 / 1; justify-self: start; }
+  body[data-surface="options"] #desktop-guidance > span { grid-row: 2; align-self: end; text-align: start; }
+  body[data-surface="options"] #open-dashboard[data-locked="true"] + #desktop-guidance > #brain-status { grid-row: 1 / span 2; }
 }
 .extension-stage #review-notice { height: 48px; margin: 0; }
 .extension-stage { position: relative; }
@@ -652,7 +654,8 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 .desktop-field > *, .desktop-field::after { grid-area: 1 / 1; }
 .desktop-field:not([data-alternate=""])::after { content: attr(data-alternate); visibility: hidden; }
 #desktop-entry .journey-actions > [data-alternate]:not([data-alternate=""]) { display: flex; align-items: center; justify-content: center; }
-#desktop-entry .journey-actions > [data-alternate]:not([data-alternate=""])::after {
+#journey-card > [data-alternate]:not([data-alternate=""]) { display: flex; }
+:is(#desktop-entry .journey-actions, #journey-card) > [data-alternate]:not([data-alternate=""])::after {
   content: attr(data-alternate); flex: none; inline-size: 100%; margin-inline-start: -100%; visibility: hidden;
 }
 .desktop-entry-heading {
@@ -855,7 +858,12 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 
 #pre-mode { margin-block: calc(2 * var(--dipsy-space-unit)); }
 #pre-mode .check-row { color: var(--dipsy-color-text); }
-#pre-mode .choice-recorded { margin: 0 0 0 1.75em; color: var(--dipsy-color-text); }
+/* Starts with the label's text: the checkbox, its browser margins and the row's gap. It is shifted over the label's
+   lower padding to stand closer to its own box, and leaves the presses there to the label. */
+#pre-mode .choice-recorded {
+  display: block; position: relative; top: -6px; margin: 0 0 0 calc(4px + 18px + 3px + 10px); min-height: 1lh;
+  color: var(--dipsy-color-text); pointer-events: none;
+}
 .mode-actions { display: grid; gap: var(--dipsy-space-unit); }
 .onboarding-card .mode-actions > * { margin: 0; }
 #access-card > #access-body:has(+ #restore-access:not(.hidden)) { margin-block-end: 0; }

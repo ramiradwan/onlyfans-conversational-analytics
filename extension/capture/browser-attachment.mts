@@ -99,9 +99,10 @@ export function attachBrowser(identity: PageIdentity, targetOrigin: string, post
   const openHook = installMethod(XMLHttpRequest.prototype, 'open', observedOpen);
   const sendHook = installMethod(XMLHttpRequest.prototype, 'send', observedSend);
 
-  const restored = (event: PageTransitionEvent) => { if (event.persisted) identity.withdrawIdentity(); };
+  const restored = (event: PageTransitionEvent) => { if (event.persisted) identity.awaitIdentity(); };
+  const activated = () => { identity.awaitIdentity(true); };
   window.addEventListener('pageshow', restored);
-  window.document?.addEventListener('prerenderingchange', identity.withdrawIdentity);
+  window.document?.addEventListener('prerenderingchange', activated);
 
   return {
     socketOpen() { return [...sockets.keys()].some(socket => socket.readyState === 1); },
@@ -117,7 +118,7 @@ export function attachBrowser(identity: PageIdentity, targetOrigin: string, post
       }
       sockets.clear();
       window.removeEventListener('pageshow', restored);
-      window.document?.removeEventListener('prerenderingchange', identity.withdrawIdentity);
+      window.document?.removeEventListener('prerenderingchange', activated);
     },
   };
 }

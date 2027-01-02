@@ -1091,6 +1091,11 @@
           "action": "resume"
         },
         {
+          "to": "extension.browser_access_ready",
+          "by": "user",
+          "action": "resume"
+        },
+        {
           "to": "extension.mode_choice",
           "by": "user",
           "action": "choose_mode"
@@ -1134,6 +1139,10 @@
         },
         {
           "to": "extension.pairing_required",
+          "by": "system"
+        },
+        {
+          "to": "extension.setup_incomplete",
           "by": "system"
         }
       ],
@@ -1195,6 +1204,10 @@
           "action": "open_creator_account"
         },
         {
+          "to": "extension.browser_access_ready",
+          "by": "system"
+        },
+        {
           "to": "extension.pairing_required",
           "by": "system"
         },
@@ -1212,6 +1225,11 @@
           "kind": "unit",
           "file": "extension/tests/customer-journey.test.mjs",
           "name": "running desktop app with no usable creator context explains setup is incomplete"
+        },
+        {
+          "kind": "unit",
+          "file": "extension/tests/customer-journey.test.mjs",
+          "name": "every state without an account has its own words, on the page and in settings"
         },
         {
           "kind": "unit",
@@ -1402,6 +1420,10 @@
         },
         {
           "to": "extension.full_unavailable",
+          "by": "system"
+        },
+        {
+          "to": "extension.setup_incomplete",
           "by": "system"
         }
       ],
@@ -4326,6 +4348,15 @@
           "to": "desktop.setup_loading",
           "by": "user",
           "action": "open_desktop"
+        },
+        {
+          "to": "extension.setup_incomplete",
+          "by": "system"
+        },
+        {
+          "to": "extension.paused",
+          "by": "user",
+          "action": "pause"
         }
       ],
       "evidence": [
@@ -4333,6 +4364,11 @@
           "kind": "unit",
           "file": "extension/tests/browser-task-entry.test.mjs",
           "name": "only the current scoped access task survives read and fixed expiry"
+        },
+        {
+          "kind": "unit",
+          "file": "extension/tests/setup-state.test.mjs",
+          "name": "the first setup is ready only while the account is known, and a pause keeps its own state"
         }
       ]
     },

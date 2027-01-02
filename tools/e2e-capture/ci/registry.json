@@ -19,6 +19,7 @@
     {"id":"popup-desktop-update","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client names an older desktop app and pairs once it is updated"],"shard":"core","retry_override":null},
     {"id":"popup-pairing-ownership","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client ownership survives focus and observer closure; owner closure cancels pairing"],"shard":"core","retry_override":null},
     {"id":"popup-confirmed-readiness","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client confirmation preserves setup and readiness comes from the desktop result"],"shard":"core","retry_override":null},
+    {"id":"preloaded-page","file":"tests/preloaded-page.spec.mjs","title_path":["a page Chromium has preloaded confirms the account only with an answer that came after it was shown"],"shard":"core","retry_override":null},
     {"id":"standalone-preview","file":"tests/standalone-preview.spec.mjs","title_path":["standalone preview survives pause, deletion, and restart without a local service"],"shard":"core","retry_override":null},
     {"id":"text-analysis-processing","file":"tests/text-analysis-processing.spec.mjs","title_path":["processing commands preserve durable enrollment and canonical findings"],"shard":"core","retry_override":null},
     {"id":"first-saved-finding","file":"tests/text-analysis-processing.spec.mjs","title_path":["first saved finding is visible after explicit processing enablement"],"shard":"core","retry_override":null},

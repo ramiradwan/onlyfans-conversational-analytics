@@ -59,8 +59,13 @@ const client = createSurfaceClient(model => {
 const page = createPageActions(client, render, {
   beforeAction: () => task?.task ?? null,
   async afterAction(previous, focused) {
-    if (retired || previous === task?.task || !task) return true;
+    if (retired || !task) return true;
     const next = task.task;
+    if (previous === next) {
+      // The button has gone while our tab loads.
+      if (focused?.classList.contains('reserved-empty')) element(task.heading).focus({ preventScroll: true });
+      return true;
+    }
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     if (retired || next !== task?.task) return true;
     const active = document.activeElement;
@@ -224,7 +229,7 @@ async function runJourneyAction(action: string | undefined) {
     return;
   }
   if (action === 'open_desktop') return desktopLaunch.launch();
-  if (action === 'open_creator_account') return openCreatorAccount();
+  if (action === 'open_creator_account') return send({ type: OBSERVER_REOPEN_TYPE });
   if (action === 'restore_access') return restoreAccess(client.model);
   if (action === 'resume') return controlCapture('resume');
   return undefined;

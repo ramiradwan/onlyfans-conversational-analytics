@@ -1197,8 +1197,72 @@ test('a cold alarm checks again after the app acknowledges capture, even with hi
   assert.equal(h.counters.starts, 0);
 });
 
-for (const reason of ['offline','refused','vanished','existing']) test('Reopen reports the resulting pin, ' + reason, async t => {
+const identityBridge = (answers, listeners = []) => ({ register() {}, clearContexts: async () => {},
+  async signedIn() {
+    const tabs = new Map([...answers].map(([id, says]) => [id, { says, endedAt: undefined }]));
+    const says = [...tabs.values()].map(tab => tab.says);
+    return { accountId: says.length && says.every(value => value === 'account') ? 'synthetic-creator' : null, tabs };
+  }, onAccountChange(listener) { listeners.push(listener); } });
+// The timers are never due, and real ones would keep this process alive.
+const idleScheduler = { setTimeout: () => 0, clearTimeout() {} };
+
+test('the status tells a page without an account from a page that has not answered', async () => {
+  const answers = new Map(), listeners = [];
+  const h = harness({ scheduler: idleScheduler, provisioningIdentityBridge: identityBridge(answers, listeners) });
+  h.permissionState.onlyFans = true;
+  h.chromeApi.windows = { getLastFocused: async () => ({ id: 1, type: 'normal', incognito: false }) };
+  h.chromeApi.tabs.create = async () => {
+    const pin = { id: 8, url: 'https://onlyfans.com/', pinned: true, active: false, status: 'loading' };
+    h.onlyFansTabs.push(pin); return pin;
+  };
+  h.controller.register();
+  const account = async () => (await h.controller.authorizationStatus()).observer.account;
+  assert.equal(await account(), 'unread', 'an open page that has said nothing is not signed out');
+  h.onlyFansTabs[0].status = 'loading';
+  await h.controller.observer.configure(null);
+  assert.equal(await account(), 'missing');
+  delete h.onlyFansTabs[0].status;
+  await h.controller.setMode('full', { evidenceEventId: 'agreement' });
+  assert.equal(h.onlyFansTabs.length, 2);
+  assert.equal(await account(), 'waiting');
+  const answer = async (id, says) => {
+    answers.set(id, says);
+    for (const listener of listeners) listener();
+    await h.controller.observer.drain();
+  };
+  await answer(8, null);
+  assert.equal(await account(), 'waiting', 'an error is not an answer about the account');
+  await answer(8, 'nobody');
+  assert.equal(await account(), 'missing');
+  await answer(8, 'account');
+  assert.equal(await account(), 'known');
+  await answer(7, null);
+  assert.equal(await account(), 'missing', 'the words follow the account the app gets');
+  answers.clear();
+  assert.equal(await account(), 'silent', 'our own tab is open and has said nothing');
+  h.onlyFansTabs.pop();
+  await h.controller.observer.configure('full');
+  assert.equal(await account(), 'unread');
+  h.onlyFansTabs.length = 0;
+  await h.controller.observer.configure('full');
+  assert.equal(await account(), 'missing', 'without a tab there is none to read');
+});
+
+test('the tabs are checked also while the app is closed', async () => {
   const h = harness();
+  h.permissionState.onlyFans = true;
+  h.local[CONSENT_STORAGE_KEY] = { ...h.controller.state, mode: 'full' };
+  await h.controller.initialize();
+  h.controller.adapter.ensureControl = async () => { throw new Error('brain_unreachable'); };
+  let checks = 0;
+  h.controller.observer.reconcileTabs = async () => { checks++; };
+  await reconcileAlarm(h);
+  assert.equal(h.controller.phase, 'identity');
+  assert.equal(checks, 1);
+});
+
+for (const reason of ['offline','refused','vanished','existing','unanswered']) test('Reopen reports the resulting pin, ' + reason, async t => {
+  const h = harness({ scheduler: idleScheduler, provisioningIdentityBridge: identityBridge(reason === 'existing' ? [[9, 'account']] : []) });
   h.permissionState.onlyFans = true;
   await h.controller.setMode('full');
   const { runtime, tabs } = h.chromeApi;
@@ -1208,15 +1272,17 @@ for (const reason of ['offline','refused','vanished','existing']) test('Reopen r
     Object.defineProperty(navigator, 'onLine', { configurable:true, value:false });
     t.after(() => { delete navigator.onLine; });
   }
-  if (reason === 'existing') h.onlyFansTabs.push(pin);
+  const earlier = { ...pin, id: 9 };
+  if (['existing','unanswered'].includes(reason)) h.onlyFansTabs.push(earlier);
   tabs.create = async () => {
     if (reason !== 'vanished') h.onlyFansTabs.push(pin);
     return pin;
   };
   const sender = { id: runtime.id, frameId: 0, url: runtime.getURL('setup.html') };
   const reply = await new Promise(resolve => runtime.onMessage.listeners[0]({ type: OBSERVER_REOPEN_TYPE }, sender, resolve));
-  const success = reason === 'offline' || reason === 'existing';
-  assert.deepEqual(h.onlyFansTabs.filter(t => t.pinned), success ? [pin] : []);
+  const pins = { offline: [pin], existing: [earlier], unanswered: [earlier, pin] }[reason] ?? [];
+  const success = pins.length > 0;
+  assert.deepEqual(h.onlyFansTabs.filter(t => t.pinned), pins);
   assert.equal(reply.ok, success);
   if (!success) assert.equal(reply.code, 'attachment_unavailable');
 });

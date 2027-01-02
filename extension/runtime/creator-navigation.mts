@@ -12,16 +12,18 @@ export function openCreatorAccount(chromeApi = globalThis.chrome) {
   return opening;
 }
 
+export async function bringForward(chromeApi: typeof chrome, tab: chrome.tabs.Tab | undefined) {
+  if (tab?.id === undefined || !Number.isInteger(tab.id)) return false;
+  try {
+    await chromeApi.tabs.update(tab.id, { active: true });
+    if (Number.isInteger(tab.windowId)) await chromeApi.windows?.update?.(tab.windowId, { focused: true });
+  } catch {}
+  return true;
+}
+
 async function focusOrOpenCreatorAccount(chromeApi: typeof chrome) {
   let tabs;
   try { tabs = await chromeApi.tabs.query({ url: [ONLYFANS_ORIGIN_PATTERN] }); } catch { return; }
-  const tab = tabs.find((candidate) => candidate.active === true) ?? tabs[0];
-  if (tab?.id !== undefined && Number.isInteger(tab.id)) {
-    try {
-      await chromeApi.tabs.update(tab.id, { active: true });
-      if (Number.isInteger(tab.windowId)) await chromeApi.windows?.update?.(tab.windowId, { focused: true });
-    } catch {}
-    return;
-  }
+  if (await bringForward(chromeApi, tabs.find((candidate) => candidate.active === true) ?? tabs[0])) return;
   await chromeApi.tabs.create({ url: 'https://onlyfans.com/', pinned: true, active: false });
 }

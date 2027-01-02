@@ -48,13 +48,17 @@ function captureEnvelope(chatId) {
   };
 }
 
-function harness({ timers = null, legacy = null } = {}) {
+function harness({ timers = null, legacy = null, prerendering = false } = {}) {
   const pageListeners = [];
   const delivered = [];
   const controls = [];
   const pageControls = [];
   let contextCallback = null;
+  const shown = new Set();
+  const document = { prerendering, addEventListener(name, fn) { if (name === 'prerenderingchange') shown.add(fn); },
+    removeEventListener(name, fn) { shown.delete(fn); } };
   const pageWindow = {
+    document,
     location: { origin: 'https://onlyfans.com' },
     postMessage(value) { pageControls.push(structuredClone(value)); },
     addEventListener(name, listener) {
@@ -117,6 +121,8 @@ function harness({ timers = null, legacy = null } = {}) {
     control(action) { let response; for (const fn of controls) fn({ type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action }, {}, value => { response = value; }); return response; },
     dispatch,
     pause() { this.control('pause'); },
+    asks: () => contextCallback !== null,
+    activate() { document.prerendering = false; for (const fn of shown) fn(); },
     resolveContext(response) {
       assert.equal(typeof contextCallback, 'function');
       const callback = contextCallback;
@@ -189,6 +195,23 @@ test('unconfirmed observations are dropped and confirmed Full observations are d
     ['chat-a', 'chat-b'],
   );
   assert.notEqual(h.delivered[0].delivery_id, h.delivered[1].delivery_id);
+});
+
+test('a preloaded page asks for its state when the browser shows it', async () => {
+  const h = harness({ prerendering: true });
+  assert.equal(h.asks(), false, 'a preloaded page gets no reply');
+  h.dispatch(captureEnvelope('preloaded'));
+  h.activate();
+  h.dispatch(captureEnvelope('unconfirmed'));
+  h.resolveContext({ ok: true, mode: 'full', consent_epoch: CONSENT_EPOCH });
+  await flush();
+  assert.deepEqual(h.pageControls.slice(-2).map(control => control.action), ['resume', 'refresh_identity']);
+  h.dispatch(captureEnvelope('shown'));
+  await flush();
+  assert.deepEqual(h.delivered.map(d => d.observation.record.chat_id), ['shown']);
+  h.control('stop');
+  h.activate();
+  assert.equal(h.asks(), false);
 });
 
 test('a delayed state confirmation cannot revive a bridge after pause', async () => {

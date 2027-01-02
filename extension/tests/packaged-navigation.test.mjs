@@ -39,6 +39,23 @@ test('the task owner focuses or opens a tab even offline', async t => {
 });
 
 for (const entry of workerEntries) {
+  test(entry + ' opens its recorded pin for every request in Full only', async () => {
+    const local = {};
+    const { worker, observations, chrome } = await workerFixture(entry, { local });
+    const open = { task: () => worker.browserTaskOwner.openCreatorAccount(),
+      desktop: () => observations.companion.onControl('browser.open.creator') };
+    for (const mode of ['off', 'full']) {
+      if (mode === 'full') await worker.consentController.setMode('full');
+      for (const request of Object.keys(open)) {
+        await open[request]();
+        const pins = (await chrome.tabs.query()).filter(tab => tab.pinned);
+        assert.equal(pins.length, 1, `${mode}, ${request}`);
+        assert.equal(local.onlyfans_own_pin?.id, mode === 'full' ? pins[0].id : undefined, `${mode}, ${request}`);
+        await chrome.tabs.remove(pins[0].id);
+        await worker.consentController.observer.drain();
+      }
+    }
+  });
   test(entry + ' allows the control session while Full awaits an account only', async () => {
     const { worker, observations } = await workerFixture(entry);
     const allowed = observations.companion.allowsControl;

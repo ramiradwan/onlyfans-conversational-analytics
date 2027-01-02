@@ -47,6 +47,7 @@ function failed(response: unknown) {
 
   const reports = installContentReports();
   const pageOrigin = window.location.origin;
+  const page: (Document & { prerendering?: boolean }) | undefined = window.document;
   let active = true;
   let forwarding = false;
   let stateGeneration = 0;
@@ -153,7 +154,8 @@ function failed(response: unknown) {
   }
 
   async function resume(fromStatus = false) {
-    if (!active) return;
+    // A preloaded page gets no reply. It asks when the browser shows it.
+    if (!active || page?.prerendering) return;
     const generation = ++stateGeneration;
     try {
       const response = await sendRuntimeMessage({ type: CAPTURE_STATE_QUERY_TYPE });
@@ -185,6 +187,8 @@ function failed(response: unknown) {
       () => reportDeliveryFailure(),
     );
   }
+
+  const shown = () => { void resume(); };
 
   function pageMessageListener(event: MessageEvent<unknown>) {
     if (event.source !== window || event.origin !== pageOrigin) return;
@@ -247,6 +251,7 @@ function failed(response: unknown) {
     window.removeEventListener('pagehide', stop);
     window.removeEventListener('focus', reportBrowserFocus);
     window.removeEventListener('visibilitychange', reportBrowserFocus);
+    page?.removeEventListener('prerenderingchange', shown);
     delete bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
     delete bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
     try { chrome.runtime?.onMessage.removeListener?.(runtimeMessageListener); } catch { /* Runtime retired. */ }
@@ -304,5 +309,6 @@ function failed(response: unknown) {
   window.addEventListener('pagehide', stop);
   window.addEventListener('focus', reportBrowserFocus);
   window.addEventListener('visibilitychange', reportBrowserFocus);
+  page?.addEventListener('prerenderingchange', shown);
   void resume();
 })();

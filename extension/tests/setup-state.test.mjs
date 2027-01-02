@@ -76,6 +76,28 @@ test('Full review requires an admitted task even when the scoped choice names Fu
   assert.equal(setupTask(model, full, review).view, 'desktop');
 });
 
+test('the first setup is ready only while the account is known, and a pause keeps its own state', () => {
+  const entry = { ...workspace, choice: null, snapshot: { browser_task: payload() } };
+  const accepted = { ...model, legal: { ...model.legal, flow: { ...flow, stage: 'mode_selection' } }, connectionRecovery: 'idle' };
+  const shown = (consent, phase, account) => {
+    const task = setupTask({ ...accepted, status: { consent, phase, observer: { account } } }, entry, initialReview());
+    return [task.browserAccessReady, task.requirement, task.journey.title, task.journey.primaryLabel];
+  };
+  for (const phase of ['identity', 'full', 'transitioning', 'unavailable']) {
+    assert.deepEqual(shown({ mode: 'full' }, phase, 'known').slice(0, 2), [true, 'browser-access-ready'], phase);
+    for (const [account, title, label] of [
+      ['missing', 'The app doesn’t see your OnlyFans account', 'Open the OnlyFans tab'],
+      ['silent', 'The extension can’t read the OnlyFans tab', 'Open the OnlyFans tab'],
+      ['unread', 'The extension can’t read your open OnlyFans tab', 'Open a new OnlyFans tab'],
+      ['waiting', 'Opening OnlyFans…', null],
+    ]) assert.deepEqual(shown({ mode: 'full' }, phase, account), [false, 'creator-account', title, label], phase);
+  }
+  for (const account of ['known', 'missing', 'silent', 'unread', 'waiting']) {
+    assert.deepEqual(shown({ mode: 'paused', resume_mode: 'full' }, 'paused', account),
+      [false, 'paused', 'Full analytics is paused', 'Resume'], account);
+  }
+});
+
 test('revocation cannot restore a Full review from the previous draft without a browser task', () => {
   const revoked = { ...model, status: { consent: { mode: 'revoked' }, phase: 'revoked' } };
   const full = { ...workspace, choice: { mode: 'full', stage: 'review' } };

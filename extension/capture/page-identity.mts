@@ -15,6 +15,8 @@ import { profileLabels, type ProfileLabels } from './profile-labels.mts';
 import { isRecord } from '../contracts/values.mts';
 
 type PageMessage = CaptureEnvelope | PreviewEnvelope | ProvisioningIdentityEnvelope;
+/** What the page last heard about the account. Without a time it waits for an answer. */
+type Heard = { confirmed: boolean; at?: number | undefined; refused?: true };
 type IdentityResult = {
   accountId: string | null;
   confirmed: boolean;
@@ -40,14 +42,16 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
   let creatorPlatformUserId: string | null = null;
   let creatorLabels: ProfileLabels = {};
   let lastConfirmedCreatorId: string | null = null;
+  let lastNamedCreatorId: string | null = null;
+  let heard: Heard | null = null;
   let socketAccountGeneration = 0;
   let previewCreatorId: string | null = null;
   let previewGeneration = 0;
   const pendingPreview: PreviewObservation[] = [];
   let pageEpoch = crypto.randomUUID();
   let identityRequestSequence = 0;
-  const pendingIdentityReads = new Set<number>();
-  let deferredIdentity: IdentityResult | null = null;
+  const pendingIdentityReads = new Map<number, number>(); // When each was sent.
+  let deferredIdentity: IdentityResult & Heard | null = null;
 
   function postPageMessage(message: PageMessage) {
     if (active && forwarding) post(message);
@@ -70,14 +74,20 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     });
   }
 
-  function postProvisioningIdentity(authenticatedProfile: (ProfileLabels & { creator_account_id: string }) | null) {
-    if (!['identity', 'full'].includes(mode)) return;
-    postPageMessage({
-      type: PROVISIONING_IDENTITY_MESSAGE_TYPE,
+  /** Repeats what the page last heard, with the time of that answer. */
+  function postIdentity() {
+    if (!heard || !['identity', 'full'].includes(mode)) return;
+    const answer: Omit<ProvisioningIdentityEnvelope, 'type' | 'authenticated_profile'> = {
       version: PROVISIONING_IDENTITY_VERSION,
       page_epoch: pageEpoch,
-      authenticated_profile: authenticatedProfile,
-    });
+      answered_at: heard.at,
+      ...(creatorPlatformUserId === null && lastNamedCreatorId !== null ? { prior_account_id: lastNamedCreatorId } : {}),
+    };
+    // Unknown document state fences capture without asserting account sign-out.
+    postPageMessage(heard.confirmed ? { type: PROVISIONING_IDENTITY_MESSAGE_TYPE, ...answer,
+      authenticated_profile: creatorPlatformUserId === null ? null
+        : { creator_account_id: creatorPlatformUserId, ...creatorLabels } }
+      : { type: PROVISIONING_IDENTITY_RESET_TYPE, ...answer, ...(heard.refused ? { signed_out: true } : {}) });
   }
 
   function requestOwnership(): Ownership {
@@ -107,7 +117,8 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
       && ownership.creatorPlatformUserId === creatorPlatformUserId && ownership.pageEpoch === pageEpoch;
   }
 
-  function replaceCreatorIdentity(nextId: string | null, confirmed: boolean, labels: unknown = {}) {
+  function replaceCreatorIdentity(nextId: string | null, next: Heard | null, labels: unknown = {}) {
+    const confirmed = next?.confirmed === true;
     const normalized = typeof nextId === 'string' && nextId.length <= 200 ? nextId : null;
     creatorLabels = normalized === null || !confirmed ? {} : profileLabels(labels);
     if (confirmed) {
@@ -115,6 +126,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
         socketAccountGeneration += 1;
       }
       lastConfirmedCreatorId = normalized;
+      lastNamedCreatorId = normalized ?? lastNamedCreatorId;
     }
     if (normalized === null || (previewCreatorId !== null && normalized !== previewCreatorId)) {
       previewGeneration += 1;
@@ -128,20 +140,15 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
       creatorPlatformUserId = normalized;
       pageEpoch = crypto.randomUUID();
     }
-    if (!confirmed && ['identity', 'full'].includes(mode)) {
-      // Unknown document state fences capture without asserting account sign-out.
-      postPageMessage({ type: PROVISIONING_IDENTITY_RESET_TYPE,
-        version: PROVISIONING_IDENTITY_VERSION, page_epoch: pageEpoch });
-    } else if (confirmed) {
-      postProvisioningIdentity(normalized === null ? null : { creator_account_id: normalized, ...creatorLabels });
-    }
+    heard = next;
+    postIdentity();
   }
 
-  function withdrawIdentity() {
-    cancelIdentityReads();
+  function withdrawIdentity(next: Heard | null) {
+    deferredIdentity = null;
     socketAccountGeneration += 1;
     pageEpoch = crypto.randomUUID();
-    replaceCreatorIdentity(null, false);
+    replaceCreatorIdentity(null, next);
   }
 
   function cancelIdentityReads() {
@@ -156,18 +163,19 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
   // Only the latest issued result wins. A 400 has no result, so keep the
   // most recent earlier outcome until all newer requests have answered.
   function finishIdentityRead(sequence: number, result: IdentityResult | null) {
+    const sentAt = pendingIdentityReads.get(sequence);
     pendingIdentityReads.delete(sequence);
     if (result) {
-      for (const older of pendingIdentityReads) {
+      for (const older of pendingIdentityReads.keys()) {
         if (older > sequence) break;
         pendingIdentityReads.delete(older);
       }
-      deferredIdentity = result;
+      deferredIdentity = { ...result, at: result.accountId === null ? Date.now() : sentAt };
     }
     if (pendingIdentityReads.size || !deferredIdentity) return;
     const outcome = deferredIdentity;
     deferredIdentity = null;
-    replaceCreatorIdentity(outcome.accountId, outcome.confirmed,
+    replaceCreatorIdentity(outcome.accountId, { confirmed: outcome.confirmed, at: outcome.at },
       outcome.captureGeneration === captureGeneration ? outcome.labels : {});
   }
 
@@ -185,16 +193,6 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
   function failIdentity(sequence: number | null, status?: number) {
     if (!currentIdentityRead(sequence)) return;
     finishIdentityRead(sequence, status === 400 ? null : { accountId: null, confirmed: status === 401 || status === 403 });
-  }
-
-  function refreshIdentity() {
-    // A readiness probe before the profile response is not evidence of sign-out.
-    if (forwarding && creatorPlatformUserId !== null) {
-      postProvisioningIdentity({ creator_account_id: creatorPlatformUserId, ...creatorLabels });
-    } else if (forwarding && lastConfirmedCreatorId !== null) {
-      postPageMessage({ type: PROVISIONING_IDENTITY_RESET_TYPE,
-        version: PROVISIONING_IDENTITY_VERSION, page_epoch: pageEpoch });
-    }
   }
 
   function bindSocket() {
@@ -228,7 +226,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     get forwarding() { return forwarding; },
     get previewCreatorId() { return previewCreatorId; },
     startIdentityRead() {
-      pendingIdentityReads.add(++identityRequestSequence);
+      pendingIdentityReads.set(++identityRequestSequence, Date.now());
       return identityRequestSequence;
     },
     currentIdentityRead,
@@ -238,8 +236,19 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     postPreview,
     updateCreatorIdentity,
     failIdentity,
-    withdrawIdentity,
-    refreshIdentity,
+    /** The site refused the session. */
+    withdrawIdentity() {
+      pendingIdentityReads.clear();
+      withdrawIdentity({ confirmed: false, at: Date.now(), refused: true });
+    },
+    /** A name the page heard before no longer counts, and the page waits for the next one. An
+     * answer that is still on its way to a preloaded page is as new as any other. */
+    awaitIdentity(readsStillCount = false) {
+      if (!readsStillCount) pendingIdentityReads.clear();
+      withdrawIdentity(creatorPlatformUserId === null ? heard : { confirmed: false });
+    },
+    // A page that has heard nothing yet says nothing. That isn't a sign-out.
+    refreshIdentity: postIdentity,
     bindSocket,
     pause,
     resume() { forwarding = active; },
@@ -256,6 +265,8 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
       creatorPlatformUserId = null;
       previewCreatorId = null;
       lastConfirmedCreatorId = null;
+      lastNamedCreatorId = null;
+      heard = null;
       pageEpoch = crypto.randomUUID();
     },
     stop() {

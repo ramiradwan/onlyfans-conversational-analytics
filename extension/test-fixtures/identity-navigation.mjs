@@ -50,10 +50,11 @@ export function identityNavigation(chromeApi = {}) {
   let page = 0;
   const pageEpoch = () => `10000000-0000-4000-8000-${String(++page).padStart(12, '0')}`;
   const h = { chromeApi, local, session, tabs, consent, identity, onboarding, owner, sender, dispatch, refreshes,
-    confirm(account = 'synthetic-creator', source = sender) { return dispatch({ type: 'ofca.provisioning.identity.update',
-      version: 1, page_epoch: pageEpoch(), authenticated_profile: account === null ? null : {
+    confirm(account = 'synthetic-creator', source = sender, answer = {}) { return dispatch({ type: 'ofca.provisioning.identity.update',
+      version: 1, page_epoch: pageEpoch(), ...answer, authenticated_profile: account === null ? null : {
         creator_account_id: account, display_name: 'Synthetic Creator', username: 'synthetic_handle' } }, source); },
-    reset(source = sender) { return dispatch({ type: 'ofca.provisioning.identity.reset', version: 1, page_epoch: pageEpoch() }, source); },
+    reset(source = sender, answer = {}) { return dispatch({ type: 'ofca.provisioning.identity.reset', version: 1,
+      page_epoch: pageEpoch(), ...answer }, source); },
     fence() { chromeApi.tabs.onUpdated.emit(17, { url: 'https://onlyfans.com/my/profile' }); },
     async navigate(order) {
       h.refresh = () => h.reset();

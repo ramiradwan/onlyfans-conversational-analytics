@@ -104,8 +104,13 @@ export interface PreviewEnvelope {
 export type ProvisioningIdentityEnvelope = {
   version: typeof PROVISIONING_IDENTITY_VERSION;
   page_epoch: string;
+  /** When the request for a name was sent, or when any other answer arrived. A page that
+   * only waits for its account has no answer, so its reset carries no time. */
+  answered_at?: number | undefined;
+  /** The account this page named before, if it names none now. That confirms nothing. */
+  prior_account_id?: string;
 } & (
-  | { type: typeof PROVISIONING_IDENTITY_RESET_TYPE }
+  | { type: typeof PROVISIONING_IDENTITY_RESET_TYPE; /** The site refused the session. */ signed_out?: true }
   | { type: typeof PROVISIONING_IDENTITY_MESSAGE_TYPE;
       authenticated_profile: (ProfileLabels & { creator_account_id: string }) | null }
 );
@@ -244,21 +249,32 @@ export function isPreviewEnvelope(value: unknown): value is PreviewEnvelope {
     && isPreviewObservation(value.observation);
 }
 
+/** What an identity answer can carry, as sent and as stored. */
+export const IDENTITY_ANSWER_FIELDS = ['answered_at', 'prior_account_id', 'signed_out'];
+export function isAnswerTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+export function validIdentityAnswer(value: Record<string, unknown>) {
+  const { answered_at: answeredAt, prior_account_id: prior, signed_out: signedOut } = value;
+  return (answeredAt === undefined || isAnswerTime(answeredAt))
+    && (prior === undefined || isIdentifier(prior)) && (signedOut === undefined || signedOut === true);
+}
+
 export function isProvisioningIdentityEnvelope(value: unknown): value is ProvisioningIdentityEnvelope {
-  if (isRecord(value) && value.type === PROVISIONING_IDENTITY_RESET_TYPE) {
-    return hasExactKeys(value, ['type', 'version', 'page_epoch'])
-      && value.version === PROVISIONING_IDENTITY_VERSION && isPageEpoch(value.page_epoch);
-  }
+  if (!isRecord(value)) return false;
+  const reset = value.type === PROVISIONING_IDENTITY_RESET_TYPE;
   if (
-    !isRecord(value)
-    || !hasExactKeys(value, ['type', 'version', 'page_epoch', 'authenticated_profile'])
-    || value.type !== PROVISIONING_IDENTITY_MESSAGE_TYPE
+    (!reset && value.type !== PROVISIONING_IDENTITY_MESSAGE_TYPE)
+    || !hasExactKeys(value, ['type', 'version', 'page_epoch', ...(reset ? [] : ['authenticated_profile']),
+      ...IDENTITY_ANSWER_FIELDS.filter(field => Object.hasOwn(value, field))])
     || value.version !== PROVISIONING_IDENTITY_VERSION
     || !isPageEpoch(value.page_epoch)
+    || !validIdentityAnswer(value)
+    || (!reset && Object.hasOwn(value, 'signed_out'))
   ) return false;
   const profile = value.authenticated_profile;
-  if (profile === null) return true;
-  return isRecord(profile)
+  if (reset || profile === null) return true;
+  return isRecord(profile) && !Object.hasOwn(value, 'prior_account_id')
     && hasExactKeys(profile, ['creator_account_id',
       ...['display_name', 'username'].filter(field => Object.hasOwn(profile, field))])
     && validProfileLabels(profile)

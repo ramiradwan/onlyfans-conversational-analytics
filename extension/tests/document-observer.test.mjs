@@ -5,11 +5,21 @@ import vm from 'node:vm';
 import { CAPTURE_CONTROLLER_VERSION, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import { DocumentObserverCoordinator } from '../runtime/document-observer.mts';
 const TAB_CLOSED_KEY = 'onlyfans_tab_closed';
+const OWN_PIN_KEY = 'onlyfans_own_pin';
+// The 20-second wait for an answer must not keep this process alive.
+const scheduler = { setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout };
+// What the pages say: an account (true), nobody (false), an error, or the time at which the page lost its account.
+const signedIn = answers => {
+  const values = [...answers.values()];
+  return { accountId: values.includes(true) && values.every(value => value === true || typeof value === 'number') ? 'creator' : null,
+    tabs: new Map([...answers].map(([id, value]) => [id, { endedAt: typeof value === 'number' ? value : undefined,
+      says: value === true ? 'account' : value === false ? 'nobody' : null }])) };
+};
 const event = () => { const listeners = []; return { addListener(fn) { listeners.push(fn); }, emit(...args) { for (const fn of listeners) fn(...args); } }; };
 function fixture({ silent = false, tabs = [{ id: 7, url: 'https://onlyfans.com/my/chats', frozen: false }] } = {}) {
-  const stored = {}, session = {}, calls = [], documents = new Map(); let scans = 0;
+  const stored = {}, session = {}, calls = [], documents = new Map(), answers = new Map(); let scans = 0;
   const browserTabs = new Map(tabs.map((value) => [value.id, { ...value }]));
-  const api = { runtime: { id: 'fixture', onStartup: event(), onInstalled: event() }, permissions: { contains: async () => true }, windows: { onRemoved:event(), getAll:async () => [{ id:1 }], getLastFocused: async () => ({ id: 2, type: 'normal' }) }, storage: { local: {
+  const api = { runtime: { id: 'fixture', onStartup: event(), onInstalled: event() }, permissions: { contains: async () => true }, windows: { onRemoved:event(), async update(id, values) { calls.push(['window', id, values]); }, getAll:async () => [{ id:1 }], getLastFocused: async () => ({ id: 2, type: 'normal' }) }, storage: { local: {
     async get(keys) { return Object.fromEntries(keys.map((key) => [key, structuredClone(stored[key])])); },
     async set(values) { Object.assign(stored, structuredClone(values)); },
   }, session: { async get(keys) { return Object.fromEntries(keys.map((key) => [key, structuredClone(session[key])])); },
@@ -26,15 +36,16 @@ function fixture({ silent = false, tabs = [{ id: 7, url: 'https://onlyfans.com/m
       change({ api, browserTabs }, tab.id, { status: 'complete' });
       return tab;
     },
-    async update(id, values) { calls.push(['update', id, values]); Object.assign(browserTabs.get(id), values); api.tabs.onUpdated.emit(id, values, browserTabs.get(id)); },
+    async update(id, values) { calls.push(['update', id, values]); Object.assign(browserTabs.get(id), values); api.tabs.onUpdated.emit(id, values, browserTabs.get(id));
+      if (values.active) api.tabs.onActivated.emit({ tabId: id }); return { ...browserTabs.get(id) }; },
     async reload(id) { calls.push(['reload', id]); },
   }, scripting: { async executeScript(request) {
     calls.push(['inject', request.target.tabId, request.world]);
     if (request.world === 'MAIN') documents.set(request.target.tabId, { mode: request.files[0].match(/mode-(\w+)/u)[1] });
     return [{ frameId: 0, documentId: `document-${request.target.tabId}` }];
   } } };
-  const observer = new DocumentObserverCoordinator({ chromeApi: api });
-  return { api, observer, calls, stored, session, scans: () => scans, browserTabs };
+  const observer = new DocumentObserverCoordinator({ chromeApi: api, scheduler, signedIn: async () => signedIn(answers) });
+  return { api, observer, calls, stored, session, answers, scans: () => scans, browserTabs };
 }
 test('attaches to an existing user document without navigation; reads cached status', async () => {
   const f = fixture(); await f.observer.configure('preview');
@@ -268,11 +279,11 @@ function add(f, tab) {
 function change(f, id, fields) {
   f.api.tabs.onUpdated.emit(id, fields, Object.assign(f.browserTabs.get(id), fields));
 }
-function worker(f, restart = false) {
+function worker(f, restart = false, options = {}) {
   for (const name of ['onCreated','onUpdated','onActivated','onRemoved','onReplaced']) f.api.tabs[name] = event();
   f.api.windows.onRemoved = event();
   if (restart) for (const key of Object.keys(f.session)) delete f.session[key];
-  const next = new DocumentObserverCoordinator({ chromeApi: f.api });
+  const next = new DocumentObserverCoordinator({ chromeApi: f.api, scheduler, signedIn: async () => signedIn(f.answers), ...options });
   next.start();
   return next;
 }
@@ -288,6 +299,309 @@ test('agreement pins once beside a user tab, without focus or changing discard p
   await Promise.all([f.observer.openPin(), f.observer.openPin()]);
   assert.deepEqual(effects(f), [['create', { url: pin.url, pinned: true, active: false, windowId: 2 }]]);
   assert.equal(f.stored[TAB_CLOSED_KEY], false);
+});
+const opened = ['create', { url: pin.url, pinned: true, active: false, windowId: 2 }];
+const loaded = ['update', 7, { url: pin.url }];
+const front = id => ['update', id, { active: true }];
+for (const answer of [undefined, true, false]) test('agreement beside a user pin that reported ' + answer, async () => {
+  const f = fixture({ tabs: [pin, ordinary] });
+  if (answer !== undefined) f.answers.set(7, answer);
+  await f.observer.configure('full');
+  await f.observer.openPin(); await f.observer.openPin();
+  assert.deepEqual(effects(f), answer === undefined ? [opened] : []);
+  assert.equal(f.observer.awaitsAnswer, answer === undefined);
+});
+for (const kind of ['silent','signed out','answered','loading','offline','used','user pin']) {
+  test('an update loads the recorded pin once for each script, ' + kind, async t => {
+    const f = start([pin, ordinary]);
+    if (kind !== 'user pin') f.stored[OWN_PIN_KEY] = { id: 7, script: 'older' };
+    await f.observer.configure('full', true);
+    if (kind === 'used') {
+      const before = worker(f);
+      f.api.tabs.onActivated.emit({ tabId: 7 });
+      await before.drain();
+    }
+    if (kind === 'answered') f.answers.set(7, true);
+    if (kind === 'loading') f.browserTabs.get(7).status = 'loading';
+    if (kind === 'offline') Object.defineProperty(navigator, 'onLine', { configurable:true, value:false });
+    t.after(() => { delete navigator.onLine; });
+    const load = async () => {
+      // An update and a browser start both clear the session.
+      const next = worker(f, true);
+      await next.configure('full'); await tick(next, false); await tick(next);
+      if (kind === 'signed out') { f.answers.set(7, false); next.identityChanged(); await next.drain(); await tick(next); }
+    };
+    await load(); await load();
+    const loads = ['silent','signed out'].includes(kind) ? [loaded] : [];
+    assert.deepEqual(effects(f), loads);
+    if (!loads.length) return;
+    f.answers.clear();
+    f.stored[OWN_PIN_KEY].script = 'another';
+    await load(); await load();
+    assert.deepEqual(effects(f), [loaded, loaded]);
+  });
+}
+for (const kind of ['restored','two pins','other page']) test('a browser start keeps the record of its own pin only, ' + kind, async () => {
+  const restored = { ...pin, id: 9, url: kind === 'other page' ? pin.url + 'my/chats/' : pin.url };
+  const f = start(kind === 'two pins' ? [restored, pin] : [restored]);
+  f.stored[OWN_PIN_KEY] = { id: 5, script: 'older' };
+  const next = worker(f, true);
+  await next.configure('full'); await tick(next);
+  assert.deepEqual(effects(f), kind === 'restored' ? [['update', 9, { url: pin.url }]] : []);
+  assert.equal(f.stored[OWN_PIN_KEY]?.id, kind === 'restored' ? 9 : undefined);
+});
+test('closing the browser keeps the record, closing or unpinning the pin ends it', async () => {
+  for (const kind of ['browser','pin','unpin']) {
+    const f = start([pin]);
+    f.stored[OWN_PIN_KEY] = { id: 7, script: CAPTURE_CONTROLLER_VERSION };
+    const next = worker(f);
+    await next.configure('full');
+    if (kind === 'unpin') change(f, 7, { pinned: false }); else closeTab(f, 7, kind === 'browser');
+    await next.drain();
+    assert.equal(f.stored[OWN_PIN_KEY]?.id, kind === 'browser' ? 7 : undefined);
+  }
+});
+test('its own pin loads once after each loss of its account, when another tab names one, within the recovery limit', async t => {
+  t.mock.timers.enable({ apis:['Date'], now:1000000 });
+  const f = start([pin, ordinary]);
+  f.stored[OWN_PIN_KEY] = { id: 7, script: CAPTURE_CONTROLLER_VERSION };
+  let next = worker(f);
+  await next.configure('full');
+  const report = async answers => {
+    for (const [id, value] of Object.entries(answers)) f.answers.set(Number(id), value);
+    next.identityChanged(); await next.drain(); await tick(next);
+  };
+  await report({ 7: false, 8: false });
+  await report({ 7: 'error', 8: true });
+  assert.deepEqual(effects(f), [], 'an answer after the sign-in leaves nothing to load');
+  Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+  t.after(() => { delete navigator.onLine; });
+  await report({ 7: 90000 });
+  assert.deepEqual(effects(f), [], 'a load without a network would be lost');
+  delete navigator.onLine;
+  await report({});
+  assert.deepEqual(effects(f), [loaded]);
+  // The page still fails, or repeats what it knew before the load.
+  for (const answer of ['error', 90000]) { t.mock.timers.tick(900000); await report({ 7: answer }); }
+  next = worker(f);
+  await next.configure('full'); await report({});
+  assert.deepEqual(effects(f), [loaded], 'also after the worker has restarted');
+  await report({ 7: Date.now(), 8: false });
+  assert.equal(effects(f).length, 1, 'no tab names an account');
+  next = worker(f);
+  await next.configure('full'); await report({ 8: true });
+  assert.deepEqual(effects(f), [loaded, loaded]);
+  t.mock.timers.tick(1); await report({ 7: Date.now() });
+  assert.equal(effects(f).length, 2, 'another loss within the limit waits');
+  t.mock.timers.tick(900000); await report({});
+  assert.equal(effects(f).length, 3);
+});
+test('a press loads its own pin when that pin named no account, never one the user has used', async () => {
+  for (const kind of ['silent','signed out','error','known','used']) {
+    const f = start([pin]);
+    f.stored[OWN_PIN_KEY] = { id: 7, script: CAPTURE_CONTROLLER_VERSION };
+    if (['signed out','error','known'].includes(kind)) f.answers.set(7, kind === 'error' ? kind : kind === 'known');
+    const next = worker(f);
+    await next.configure('full');
+    if (kind === 'used') f.api.tabs.onActivated.emit({ tabId: 7 });
+    await Promise.all([next.openPin(), next.openPin()]);
+    assert.deepEqual(effects(f), kind === 'known' ? [] : kind === 'used' ? [opened] : [loaded]);
+  }
+});
+const acts = {
+  clicked: f => f.api.tabs.onActivated.emit({ tabId: 7 }),
+  'in front': f => { f.browserTabs.get(7).active = true; },
+  unpinned: f => change(f, 7, { pinned: false }),
+  gone: f => change(f, 7, { url: 'https://example.org/' }),
+  paused: (f, next) => next.invalidate(),
+};
+for (const [cause, kind, answers, run] of [
+  ['a press', 'update', {}, next => next.openPin(true)],
+  ['an update', 'update', {}, next => next.configure('full')],
+  ['a later sign-in', 'update', { 7: 1, 8: true }, next => tick(next)],
+  ['another pin that names the account', 'remove', { 8: true }, next => tick(next)],
+]) for (const act of Object.keys(acts)) test(`nothing loads or removes our pin after the user has acted, ${cause}, ${act}`, async () => {
+  // The user acts right after the first, the second, … record is written. Zero is the run without an act.
+  for (let write = 0, writes = 1; write <= writes; write++) {
+    const f = start([pin, { ...ordinary, pinned: kind === 'remove' }]);
+    f.stored[OWN_PIN_KEY] = { id: 7, script: cause === 'an update' ? 'older' : CAPTURE_CONTROLLER_VERSION };
+    const next = worker(f);
+    await next.configure('full', cause === 'an update');
+    for (const [id, value] of Object.entries(answers)) f.answers.set(Number(id), value);
+    f.calls.length = 0;
+    let count = 0, acted = write ? Infinity : 0;
+    for (const area of [f.api.storage.local, f.api.storage.session]) {
+      const set = area.set;
+      area.set = async values => {
+        await set(values);
+        if (++count === write && f.browserTabs.has(7)) { acts[act](f, next); acted = f.calls.length; }
+      };
+    }
+    await run(next)?.catch(() => undefined); await next.drain();
+    if (!write) writes = count;
+    const ours = f.calls.slice(acted).filter(([call, id]) => ['update', 'remove'].includes(call) && id === 7);
+    assert.deepEqual(ours.map(([call]) => call), write ? [] : [kind], `write ${write}`);
+  }
+});
+test('the script version is on record before its load starts', async () => {
+  const f = start([pin]), recorded = [];
+  f.stored[OWN_PIN_KEY] = { id: 7, script: 'older' };
+  const update = f.api.tabs.update;
+  f.api.tabs.update = (...args) => { recorded.push(f.stored[OWN_PIN_KEY].script); return update(...args); };
+  await worker(f, true).configure('full');
+  assert.deepEqual(recorded, [CAPTURE_CONTROLLER_VERSION]);
+});
+const answerTimers = () => {
+  const due = new Set();
+  return { due, scheduler: { setTimeout(fn, ms) { if (ms === 20000) due.add(fn); return fn; }, clearTimeout(fn) { due.delete(fn); } },
+    async fire(next) { for (const fn of [...due]) fn(); for (let i = 0; i < 5; i++) await next.drain(); } };
+};
+for (const [kind, tabs, known, answer, shown] of [
+  ['no tab, named', [], {}, true, null],
+  ['no tab, signed out', [], {}, false, 12],
+  ['no tab, silent', [], {}, undefined, 12],
+  ['unread tab, named', [ordinary], {}, true, null],
+  ['unread tab, signed out', [ordinary], {}, false, 12],
+  ['unread tab, silent', [ordinary], {}, undefined, 12],
+  ['unread pin and tab, named', [pin, { ...ordinary, active: true }], {}, true, null],
+]) test('a press opens its pin behind the page and brings it forward only when the user has to look, ' + kind, async () => {
+  const f = fixture({ tabs }), timers = answerTimers();
+  for (const [id, value] of Object.entries(known)) f.answers.set(Number(id), value);
+  const next = worker(f, false, { scheduler: timers.scheduler });
+  await next.configure('full');
+  await Promise.all([next.openPin(true), next.openPin(true)]);
+  assert.deepEqual(effects(f), [opened]);
+  assert.equal(next.awaitsAnswer, true);
+  if (answer === undefined) await timers.fire(next);
+  else { f.answers.set(12, answer); next.identityChanged(); await next.drain(); await next.drain(); }
+  assert.deepEqual(effects(f), shown ? [opened, front(shown)] : [opened]);
+  assert.deepEqual(f.calls.filter(([call]) => call === 'window'), shown ? [['window', 2, { focused: true }]] : []);
+  assert.equal(next.awaitsAnswer, false);
+});
+test('a press that loads our pin again brings it forward only when the user has to look', async () => {
+  for (const answer of [true, false, 'error', undefined]) {
+    const f = start([pin]), timers = answerTimers();
+    f.stored[OWN_PIN_KEY] = { id: 7, script: CAPTURE_CONTROLLER_VERSION };
+    const next = worker(f, false, { scheduler: timers.scheduler });
+    await next.configure('full');
+    await next.openPin(true);
+    change(f, 7, { status: 'loading' });
+    if (answer !== undefined) f.answers.set(7, answer);
+    next.identityChanged(); await next.drain(); await next.drain();
+    // Only "nobody" is an answer to act on. An error can still give way to one.
+    assert.deepEqual(effects(f), answer === false ? [loaded, front(7)] : [loaded]);
+    assert.equal(next.awaitsAnswer, ['error', undefined].includes(answer));
+    await timers.fire(next);
+    assert.deepEqual(effects(f), answer === true ? [loaded] : [loaded, front(7)]);
+  }
+});
+test('the answer of another tab leaves our pin waiting for its own', async () => {
+  const f = fixture({ tabs: [ordinary] }), timers = answerTimers();
+  const next = worker(f, false, { scheduler: timers.scheduler });
+  await next.configure('full');
+  await next.openPin(true);
+  f.answers.set(8, false); next.identityChanged(); await next.drain(); await next.drain();
+  assert.equal(next.awaitsAnswer, true);
+  assert.deepEqual(effects(f), [opened]);
+});
+test('a press brings a tab of hers forward only after that tab has answered', async () => {
+  for (const [tabs, answers, shown] of [
+    [[ordinary], [[8, false]], 8],
+    [[pin, ordinary], [[7, false], [8, false]], 8],
+    [[pin, { ...ordinary, id: 9 }, ordinary], [[8, false]], 8],
+    [[pin], [[7, false]], 7],
+    [[pin, ordinary], [[7, true], [8, true]], 8],
+    [[pin, ordinary], [[7, true], [8, false]], 8],
+    [[pin, ordinary], [[7, 1], [8, true]], 8],
+    [[pin, { ...ordinary, id: 9 }, ordinary], [[9, 'error'], [8, false]], 8],
+  ]) {
+    const f = fixture({ tabs });
+    for (const [id, value] of answers) f.answers.set(id, value);
+    const next = worker(f);
+    await next.configure('full');
+    await next.openPin(true);
+    assert.deepEqual(effects(f), [front(shown)]);
+    assert.equal(next.awaitsAnswer, false);
+  }
+});
+test('a tab that names an account the others contradict does not come forward', async () => {
+  const f = fixture({ tabs: [ordinary, { ...ordinary, id: 9 }] });
+  f.answers.set(8, true); f.answers.set(9, 'error');
+  const next = worker(f);
+  await next.configure('full');
+  await next.openPin(true);
+  assert.deepEqual(effects(f), [opened]);
+});
+for (const kind of ['agreement','update','alarm','startup']) test('a pin that opened without a press stays behind, ' + kind, async () => {
+  for (const silent of [true, false]) {
+    const f = start(['update','alarm'].includes(kind) ? [pin] : []), timers = answerTimers();
+    if (kind !== 'agreement') f.stored[OWN_PIN_KEY] = { id: 7, script: kind === 'update' ? 'older' : CAPTURE_CONTROLLER_VERSION };
+    const next = worker(f, kind !== 'agreement', { scheduler: timers.scheduler });
+    await next.configure('full');
+    if (kind === 'agreement') await next.openPin();
+    if (kind === 'alarm') { add(f, ordinary); f.answers.set(8, true); f.answers.set(7, 1); next.identityChanged(); await next.drain(); f.answers.delete(8); }
+    if (kind === 'startup') await tick(next);
+    const before = effects(f);
+    assert.equal(before.length, 1);
+    if (silent) await timers.fire(next);
+    else { const id = kind === 'agreement' || kind === 'startup' ? 12 : 7;
+      change(f, id, { status: 'loading' }); f.answers.set(id, false); next.identityChanged(); await next.drain(); await next.drain(); }
+    assert.equal(next.awaitsAnswer, false);
+    assert.deepEqual(effects(f), before);
+  }
+});
+test('a press during the load of our pin counts for that load', async () => {
+  const f = fixture({ tabs: [] }), timers = answerTimers();
+  const next = worker(f, false, { scheduler: timers.scheduler });
+  await next.configure('full');
+  await next.openPin();
+  await next.openPin(true);
+  f.answers.set(12, false); next.identityChanged(); await next.drain(); await next.drain();
+  assert.deepEqual(effects(f), [opened, front(12)]);
+});
+test('a pin the user closes, opens or replaces with a known account never comes forward', async () => {
+  for (const kind of ['closed','used','unpinned','known','paused']) {
+    const f = fixture({ tabs: [ordinary] }), timers = answerTimers();
+    const next = worker(f, false, { scheduler: timers.scheduler });
+    await next.configure('full');
+    await next.openPin(true);
+    if (kind === 'closed') {
+      closeTab(f, 12); await next.drain();
+      assert.equal(next.awaitsAnswer, false, 'a closed tab is not loading');
+    }
+    if (kind === 'used') f.api.tabs.onActivated.emit({ tabId: 12 });
+    if (kind === 'unpinned') change(f, 12, { pinned: false });
+    if (kind === 'known') f.answers.set(8, true);
+    if (kind === 'paused') await next.configure('full', true);
+    await timers.fire(next);
+    assert.deepEqual(effects(f), [opened]);
+  }
+});
+test('waiting ends with the answer of the loaded page or after twenty seconds', async () => {
+  for (const kind of ['answer','silence']) {
+    const f = fixture({ tabs: [] }), { due: timers, scheduler: timed } = answerTimers(); let changes = 0;
+    const next = worker(f, false, { changed: () => { changes++; }, scheduler: timed });
+    await next.configure('full');
+    await next.openPin();
+    assert.equal(next.awaitsAnswer, true);
+    next.identityChanged(); await next.drain();
+    assert.equal(next.awaitsAnswer, true, 'a page that is still loading has not answered');
+    const before = changes;
+    if (kind === 'answer') { f.answers.set(12, false); next.identityChanged(); await next.drain(); }
+    else for (const fire of timers) fire();
+    assert.equal(next.awaitsAnswer, false);
+    assert.equal(changes, before + 1);
+    if (kind === 'answer') assert.equal(timers.size, 0);
+  }
+});
+test('after an update from a version without a recorded choice only a press opens a pin', async () => {
+  const f = fixture({ tabs: [{ ...pin, pinned: false }] });
+  f.stored.ofca_consent_v1 = { mode: 'full' };
+  const next = worker(f, true);
+  await next.configure('full'); await tick(next); await tick(next);
+  assert.deepEqual(effects(f), []);
+  await next.openPin();
+  assert.deepEqual(effects(f), [opened]);
 });
 test('legacy Full needs a first pin, ordinary tabs hide the closed label even when silent', async () => {
   const f = fixture({ tabs: [], silent: true });
@@ -414,7 +728,7 @@ for (const reason of ['app','permission','pause','create','incognito','window','
     assert.equal(effects(f).length, 1);
   });
 }
-for (const kind of ['ordinary','unloaded','frozen','loading','pending','error','used','unpin','redirect','restored']) test('late Restore ' + kind, async () => {
+for (const kind of ['ordinary','unloaded','frozen','loading','pending','error','used','unpin','redirect','restored','unanswered','signed out']) test('late Restore ' + kind, async () => {
   const f = start();
   await f.observer.configure('identity');
   await tick(f.observer);
@@ -429,6 +743,7 @@ for (const kind of ['ordinary','unloaded','frozen','loading','pending','error','
   };
   add(f, kind === 'ordinary' ? ordinary : { ...pin, discarded:kind === 'unloaded', frozen:kind === 'frozen',
     status:kind === 'loading' ? 'loading' : 'complete', pendingUrl:kind === 'pending' ? pin.url : undefined });
+  if (kind !== 'unanswered') f.answers.set(pin.id, kind !== 'signed out');
   await next.configure('full'); await tick(next); await next.drain();
   assert.equal(f.browserTabs.has(12), !['redirect','restored'].includes(kind));
   assert.equal(f.stored[TAB_CLOSED_KEY], false);

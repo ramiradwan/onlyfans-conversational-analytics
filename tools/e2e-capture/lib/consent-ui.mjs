@@ -268,6 +268,12 @@ export async function admitSyntheticBrowserAccess(setup) {
     { task, draft_scope: record.draft_scope });
 }
 
+/** What the page says next depends on what the OnlyFans pages have answered by then. */
+async function expectAgreementFinished(setup) {
+  await expect(setup.locator('#mode-choice')).toBeHidden();
+  await expect(setup.locator('#journey-card, #desktop-entry').filter({ visible: true })).toHaveCount(1);
+}
+
 async function finishSyntheticBrowserAccess(setup) {
   const dismissed = await setup.evaluate(async () => {
     const result = await chrome.runtime.sendMessage({ type: 'ofca.workspace.v1', action: 'dismiss_browser_task' });
@@ -386,7 +392,7 @@ export async function upgradePreviewToFull(context, setup, worker, proofSteps) {
   proofSteps?.push('Test verified the Full disclosure');
   expect(await reviewEvidence(setup)).toEqual(preview);
   await acceptPermissionFor(context, setup, worker, 'Enable Full analytics', [ONLYFANS_ORIGIN_PATTERN]);
-  await expect(setup.locator('#journey-title')).toHaveText('Browser access is ready');
+  await expectAgreementFinished(setup);
   const full = await reviewEvidence(setup);
   expect(full.mode_review_transaction_id).toBe(preview.transaction_id);
   expect(full.transaction_id).not.toBe(preview.transaction_id);
@@ -401,7 +407,7 @@ export async function connectFullAnalytics(context, setup, worker) {
   await configureSyntheticLegalBindings(worker, setup);
   await completePreModeLegalActions(setup, 'full');
   await acceptPermissionFor(context, setup, worker, 'Enable Full analytics', [ONLYFANS_ORIGIN_PATTERN]);
-  await expect(setup.locator('#journey-title')).toHaveText('Browser access is ready');
+  await expectAgreementFinished(setup);
   await finishSyntheticBrowserAccess(setup);
   await setup.bringToFront();
 }

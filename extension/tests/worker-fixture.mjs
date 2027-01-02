@@ -58,7 +58,7 @@ function event() {
 export async function workerFixture(entry, { local = {}, session = {} } = {}) {
   const tabs = new Map();
   const removed = new Set();
-  const accountChange = event(), authorityInvalidated = event();
+  const accountChange = event(), answer = event();
   const chrome = {
     runtime: {
       id: 'synthetic-extension-id', getManifest: () => ({ version: '2.0.4' }),
@@ -110,7 +110,7 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
       async unregisterContentScripts() {},
     },
   };
-  const observations = { invalidations: 0, notifications: 0, sockets: [] };
+  const observations = { invalidations: 0, notifications: 0, kept: [], sockets: [] };
   const companion = {
     adapter: {
       onWake() { return () => {}; },
@@ -120,6 +120,7 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
     captureControlOwner: () => 'offline', registerPopup() {}, onRevoked() {}, async ensureControl() {}, reportSurface() {},
     async hasSavedPairing() { return false; },
     invalidate() { observations.invalidations += 1; },
+    keepFor(accountId) { observations.kept.push(accountId); },
     notifySurfaces() { observations.notifications += 1; },
   };
   const dependencies = {
@@ -142,7 +143,7 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
       register() {},
       async currentAccountId() { return null; },
       onAccountChange: accountChange.addListener,
-      onAuthorityInvalidated: authorityInvalidated.addListener,
+      onAnswer: answer.addListener,
     }) },
     'account-bound-capture-bridge': { createAccountBoundCaptureMessageBridge: options => ({
       ...options, register() {},
@@ -163,5 +164,5 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
   }, { filename: entry });
   const worker = module.exports;
   await worker.consentController.initialize();
-  return { worker, observations, accountChange, authorityInvalidated, chrome };
+  return { worker, observations, accountChange, answer, chrome };
 }

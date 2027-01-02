@@ -1,6 +1,7 @@
 import type { CaptureControlOwner } from '../contracts/browser.mts';
 import { localHistoryError, startupError, transportState } from '../contracts/delivery.mts';
 import type { CaptureState } from '../transport/acquisition-types.mts';
+import type { SignedIn } from '../transport/provisioning-identity.mts';
 import { fullCaptureMode, type ConsentPhase, type ConsentState } from './consent-state.mts';
 import type { ContentAttachment, Scheduler } from './content-attachment.mts';
 import type { Runtime } from './consent-runtime.mts';
@@ -29,6 +30,7 @@ interface CaptureView {
   runtime: Runtime;
 }
 interface ConsentView extends CaptureView {
+  observer: Pick<DocumentObserverCoordinator, 'snapshot' | 'awaitsAnswer'>;
   attachment: ContentAttachment;
   deletionPending: boolean;
 }
@@ -97,15 +99,19 @@ export interface ConsentStatus extends AuthorizationStatus {
 // projecting. Observer and transport fields then refer to one instant.
 export function projectAuthorizationStatus(
   view: ConsentView, onlyFansPermission: boolean, historyPermission: boolean,
-  brainReachable: boolean, runtime: RuntimeSummary,
+  signedIn: SignedIn | undefined, brainReachable: boolean, runtime: RuntimeSummary,
 ) {
-  const { tabs: onlyFansTabs, attached, closed } = view.observer.snapshot();
+  const { tabs: onlyFansTabs, attached, closed, own } = view.observer.snapshot();
+  // A loaded page that says nothing can't be read. That isn't a signed-out answer.
+  const silent = onlyFansTabs.some(tab => !tab.loading) && ![...signedIn?.tabs.values() ?? []].some(({ says }) => says);
+  const account: 'known' | 'waiting' | 'missing' | 'silent' | 'unread' = signedIn?.accountId ? 'known'
+    : view.observer.awaitsAnswer ? 'waiting' : !silent ? 'missing' : own ? 'silent' : 'unread';
   return {
     schema: 'ofca-popup-status/v1' as const,
     consent: structuredClone(view.state),
     phase: view.phase,
     reload_required: false,
-    observer: { attachment: attached ? 'ready' : view.attachment.scriptMode ? 'checking' : 'blocked', closed },
+    observer: { attachment: attached ? 'ready' : view.attachment.scriptMode ? 'checking' : 'blocked', closed, account },
     onlyfans_permission: onlyFansPermission,
     local_service_permission: true,
     history_permission: historyPermission,
