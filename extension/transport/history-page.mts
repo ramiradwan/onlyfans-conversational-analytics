@@ -1,5 +1,9 @@
+import { encodeMessageContinuation } from 'local-authenticated-read-connector/browser-signing';
 import type { CanonicalMessage, HistoryReadResult, ReadResult } from 'local-authenticated-read-connector/browser-signing';
 import { projectHistory } from '../capture/history-observation.mts';
+
+// The largest safe integer. The page below it holds the newest messages while every message ID stays under it.
+const ABOVE_NEWEST_MESSAGE = '9007199254740991';
 
 export interface HistoryPageContext {
   observedAt: string;
@@ -20,6 +24,19 @@ export function historyReadOptions(counterpartyId?: string | null) {
     historyEvidence: 'connector-history/v1' as const,
     ...(counterpartyId == null ? {} : { counterpartyId }),
   };
+}
+
+/**
+ * The position a message request asks for. OnlyFans clears the unread mark of a chat
+ * when a request names no message, so any other cursor is refused before it is sent.
+ */
+export function messagePageCursor(conversationId: string, stored: string | null) {
+  try {
+    const cursor = encodeMessageContinuation(conversationId,
+      stored === null ? ABOVE_NEWEST_MESSAGE : stored.slice(stored.lastIndexOf('.') + 1));
+    if (stored === null || stored === cursor) return cursor;
+  } catch { /* Refused below. */ }
+  throw Object.assign(new Error('Message cursor does not belong to this chat'), { code: 'invalid_request' });
 }
 
 function invalidPage(): never {

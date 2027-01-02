@@ -1133,7 +1133,7 @@ def test_missing_staging_root_returns_a_finding(tmp_path: Path) -> None:
 def test_packaged_publication_resources_and_authority_are_verified(tmp_path: Path, fault: str) -> None:
     stage = _stage_runtime_tree(tmp_path)
     if fault == "renamed_synthetic_root":
-        with tarfile.open(ROOT / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.7.tgz") as archive:
+        with tarfile.open(ROOT / "extension/vendor/local-authenticated-read-connector-0.7.0-rc.1.tgz") as archive:
             trust = json.loads(archive.extractfile("package/publication/vectors.json").read())["trust"]
         trust["roots"][0]["kid"] = "dipsy-signing-root-01"
         (stage / "_internal/app/security/signing-publication-trust.json").write_text(json.dumps(trust), encoding="utf-8")

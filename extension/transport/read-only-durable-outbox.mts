@@ -350,9 +350,10 @@ function sameHistoryJob(left: JobIdentity, right: JobIdentity) {
 
 // A terminal page proves a boundary, not the presence of the named head.
 // The same transaction sees prior pages, the current page and known removals.
-async function requireHead(tx: IngestionTransaction, meta: IngestionMeta, chatId: string, messageId: string) {
+// A stored head does not explain a read that found no messages at all.
+async function requireHead(tx: IngestionTransaction, meta: IngestionMeta, chatId: string, messageId: string, empty: boolean) {
   const message = await tx.get(INGESTION_STORES.messages, messageId);
-  if (message?.chat_id !== chatId || (!message.tombstone && (message.missing || message.last_source_seq <= meta.recovery_floor_seq))) {
+  if (message?.chat_id !== chatId || (!message.tombstone && (empty || message.missing || message.last_source_seq <= meta.recovery_floor_seq))) {
     throw new InvariantViolation('missing_head', 'Listed message is missing');
   }
 }
@@ -1076,12 +1077,14 @@ export class DurableIngestOutbox {
           }
           const materialSequence = meta.last_source_seq;
           if (job.kind === 'conversation' && 'phase' in jobPatch && jobPatch.phase === 'complete') {
-            for (const id of job.required_heads ?? []) await requireHead(tx, meta, job.conversation_id, id);
+            const empty = job.cursor === null && changes.length === 0;
+            for (const id of job.required_heads ?? []) await requireHead(tx, meta, job.conversation_id, id, empty);
           }
           for (const rawEvidence of evidence) {
             const itemEvidence = typeof rawEvidence === 'function' ? rawEvidence(materialSequence, job) : rawEvidence;
             if (itemEvidence.type === 'check.chat_reconciled' && itemEvidence.target_head.message_id) {
-              await requireHead(tx, meta, itemEvidence.chat_id, itemEvidence.target_head.message_id);
+              const empty = job.kind === 'catchup' && job.frozen[itemEvidence.chat_id]?.cursor === null && changes.length === 0;
+              await requireHead(tx, meta, itemEvidence.chat_id, itemEvidence.target_head.message_id, empty);
             }
             const item = await appendChange(
               tx,

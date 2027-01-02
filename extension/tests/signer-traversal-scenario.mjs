@@ -1,4 +1,6 @@
 // Synthetic deterministic native pages shared by Node and real-browser recovery qualification.
+import { NEWEST_ID } from './message-site.mjs';
+
 export const TRAVERSAL_ACCOUNT = 'synthetic-companion-account';
 export const TRAVERSAL_CREATOR = '9001';
 export const TRAVERSAL_TIME = '2026-09-11T12:00:00.000Z';
@@ -49,9 +51,10 @@ export function nativeTraversalBody(request) {
     if (url.searchParams.get('order') !== 'desc' || url.searchParams.has('lastId')) {
       throw new Error('Expected signer-owned descending pagination');
     }
+    const anchor = url.searchParams.get('id');
+    if (anchor === null) throw new Error('A message request without a position clears the unread mark');
     if (url.pathname.endsWith('/101/messages')) {
-      const anchor = url.searchParams.get('id');
-      if (anchor === null) return { list: ['900', '899'].map((id) => message(id)), hasMore: true };
+      if (anchor === NEWEST_ID) return { list: ['900', '899'].map((id) => message(id)), hasMore: true };
       if (anchor === '899') return { list: ['899', '898'].map((id) => message(id)), hasMore: true };
       if (anchor === '898') return { list: [message('897')], hasMore: false };
     }

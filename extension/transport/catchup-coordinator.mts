@@ -1,7 +1,7 @@
 import { prepareSigningDependency } from '../runtime/signing-parameters.mts';
 import { MAX_CURSOR_LENGTH, SAFE_CURSOR } from 'local-authenticated-read-connector/browser-signing';
 import { normalizeSignerConversation, normalizeSignerMessagePage } from './read-only-signer-normalization.mts';
-import { historyReadOptions } from './history-page.mts';
+import { historyReadOptions, messagePageCursor } from './history-page.mts';
 import { awaitWithAbort, notifyHistoryStateChanged } from './acquisition-lifecycle.mts';
 import { AcquisitionAllowance, emptyCounters, REQUEST_CATEGORIES } from './acquisition-allowance.mts';
 import { parseCaptureStateReportResponse, parseHistoryCheckBeginResponse } from '../protocol/read-only.mts';
@@ -627,7 +627,7 @@ export class CatchupCoordinator {
         try {
           const { cursor, seen } = target;
           const signal = this.controller.signal;
-          const query = { limit: policy.page_size, cursor };
+          const query = { limit: policy.page_size, cursor: inventory ? cursor : messagePageCursor(target.chatId, cursor) };
           const options = {
             refreshMode: 'allow' as const, signal,
             ...(this.signer.parameterOwner ? { reserveProof: async () => {

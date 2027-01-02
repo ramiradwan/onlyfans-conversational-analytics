@@ -7,6 +7,7 @@ import { mapPlatformObservation } from '../transport/read-only-capture-ingestion
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
+import { clearedMarks } from './message-site.mjs';
 import { createSignerReleaseFixture } from './signer-release-fixture.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
 
@@ -27,6 +28,7 @@ export async function readBySigner(outbox, list, messages = lastMessages(list)) 
     session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1' }) });
   await coordinator.wake();
   assert.equal(coordinator.historyErrorCode(), null);
+  assert.deepEqual(clearedMarks, []);
   coordinator.stop();
 }
 

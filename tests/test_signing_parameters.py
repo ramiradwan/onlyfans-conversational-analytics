@@ -22,12 +22,12 @@ from tests.wait_support import TEST_WAIT_SECONDS
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = [pytest.mark.ci_tier("fast")]
-ARCHIVE = ROOT / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.7.tgz"
+ARCHIVE = ROOT / "extension/vendor/local-authenticated-read-connector-0.7.0-rc.1.tgz"
 
 
 def vectors():
     raw = ARCHIVE.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "71316e1ac0d7e411b61981a0fd9ca98896e6c939835c7ea8ef0faaef3013c9b5"
+    assert hashlib.sha256(raw).hexdigest() == "04ba3bb0a3d3b7d2324f625004a903c1c3afb7cc096acbc6fb3b3aa712b11f51"
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         raw = archive.extractfile("package/publication/vectors.json").read()
     assert hashlib.sha256(raw).hexdigest() == "e539f44ce5765d7b0262aef08f362e9c87ed3b3ce6422a18bcaf287e357f109b"

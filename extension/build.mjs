@@ -404,7 +404,7 @@ const PASSIVE_CONNECTOR_FILES = new Set([
   'src/observations.js', 'src/errors.js',
   ...['operations', 'message-continuation', 'response', 'canonical-page', 'validation-limits',
     'diagnostics', 'history-evidence', 'history-event-kind', 'history-source', 'history-reply',
-    'history-observations', 'history-normalization'].map((name) => `src/signing/${name}.js`),
+    'history-observations', 'history-normalization', 'history-details'].map((name) => `src/signing/${name}.js`),
 ]);
 
 // esbuild reports paths relative to ROOT. Only pinned third-party inputs may supply JavaScript.

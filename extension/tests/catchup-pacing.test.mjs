@@ -4,6 +4,7 @@ import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
+import { marked } from './unread-marks.mjs';
 import { emptyCounters } from '../transport/acquisition-allowance.mts';
 
 test('a restored checkpoint cannot grant history access or reset automatic request limits', async () => {
@@ -39,7 +40,7 @@ test('a restored checkpoint cannot grant history access or reset automatic reque
       now: () => new Date(now).toISOString(), delay: async () => {},
       configuration: () => traversalConfiguration({ enabled, pages_per_wake: 1 }),
       session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1' }),
-      signer: { async read({ operation }) {
+      signer: { read: marked(async ({ operation }) => {
         calls.push(operation);
         if (operation === 'identity') return { success: true, operation, data: { id: '9001' } };
         const list = operation === 'conversations';
@@ -47,7 +48,7 @@ test('a restored checkpoint cannot grant history access or reset automatic reque
           items: list ? [{ id: '123', platform_user_id: '123', display_name: null, updated_at: null }] : [],
           continuation: null, boundary: list ? 'inventory_end' : 'history_start',
         } };
-      } },
+      }) },
     });
     try { return await coordinator.wake(); } finally { coordinator.stop(); }
   };

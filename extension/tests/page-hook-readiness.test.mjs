@@ -3,11 +3,12 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { parseTypedResponse } from 'local-authenticated-read-connector/browser-signing';
+import { buildOperationRequest, encodeMessageContinuation, parseTypedResponse } from 'local-authenticated-read-connector/browser-signing';
 import { CAPTURE_LIMITS } from '../capture/delivery-queue.mts';
 import { readBoundedJson } from '../capture/bounded-json.mts';
 import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mts';
+import { messagePageCursor } from '../transport/history-page.mts';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { DeliveryCaptureIngestionService } from '../transport/read-only-delivery-capture-ingestion.mts';
@@ -284,6 +285,34 @@ test('a rejected GET page cannot be salvaged as individual messages or attribute
   new h.window.WebSocket('wss://ws2.onlyfans.com/ws').emit({ type: 'new_message', data: other });
   assert.equal(h.captures().length, 0);
   assert.equal(h.requests(), 2);
+});
+
+test('a page below one message is accepted or refused as a whole when the connector asked for it', async () => {
+  const row = { ...message, id: '899' }, unreadable = { ...message, id: '' };
+  // The addresses come from the connector, so a new cursor form shows here.
+  const own = stored => buildOperationRequest('message-page',
+    { conversationId: 'chat-a', query: { limit: 2, cursor: messagePageCursor('chat-a', stored) } }).url.href;
+  const first = own(null), later = own(encodeMessageContinuation('chat-a', '900'));
+  assert.match(first, /id=9007199254740991&/u);
+  assert.match(later, /id=900&/u);
+  const site = '/api2/v2/chats/chat-a/messages?limit=2&order=desc&skip_users=all';
+  for (const [address, source, kept] of [
+    [first, 'passive-history', 0], [later, 'passive-history', 0],
+    [`${site}&id=900`, 'passive-message', 1], [site, 'passive-message', 1],
+    ['/api2/v2/chats/chat-a/messages?id=oldest&order=desc&limit=2', 'passive-message', 1],
+  ]) {
+    const h = harness();
+    await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+    const capture = async list => {
+      h.posts.length = 0;
+      h.setFetch(async () => Response.json({ list, hasMore: false }));
+      await h.window.fetch(address);
+      await flush();
+      return h.captures().map(({ observation: { record } }) => [record.message_id, ...record.observation.sources]);
+    };
+    assert.deepEqual({ readable: await capture([row, { ...row, id: '898' }]), refused: await capture([row, unreadable]) },
+      { readable: [['899', source], ['898', source]], refused: [['899', source]].slice(0, kept) }, address);
+  }
 });
 
 test('own socket echo crosses worker ingestion into the durable outbound outbox', async () => {

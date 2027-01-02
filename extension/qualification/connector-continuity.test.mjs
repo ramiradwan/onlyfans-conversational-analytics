@@ -46,20 +46,22 @@ test('the installed connector reads three pages after its 400 with just one nati
     const user = req.headers['user-id'];
     const valid = signature(rule, req.headers.time, req.url, user ?? '0') === req.headers.sign;
     const status = valid ? 200 : 400;
-    answers.push([identity ? user ? 'connector' : 'page' : 'messages', status]);
+    answers.push([identity ? user ? 'connector' : 'page' : req.url, status]);
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'x-of-rev': rule.source_revision });
     res.end(JSON.stringify(valid ? nativeTraversalBody({ operation: identity ? 'identity' : 'message-page', url }) : {}));
   });
   await new Promise((resolve, reject) => server.on('error', reject).listen(0, '127.0.0.1', resolve));
 
-  // Only the connector needs a real worker. Use the built page hook in the document.
+  // Only the connector and its message positions need a real worker. Use the built page hook in the document.
   await writeFile(path.join(extension, 'manifest.json'), JSON.stringify({
     manifest_version: 3, name: 'Connector fixture', version: '1',
     permissions: ['scripting', 'webRequest', 'storage'], host_permissions: ['https://onlyfans.com/*'],
     background: { service_worker: 'background.js' },
   }));
-  await build({ absWorkingDir: EXTENSION_ROOT, entryPoints: ['local-authenticated-read-connector/browser-signing'],
-    bundle: true, globalName: 'connector', outfile: path.join(extension, 'background.js') });
+  await build({ absWorkingDir: EXTENSION_ROOT, stdin: { resolveDir: EXTENSION_ROOT, contents:
+    `export * from 'local-authenticated-read-connector/browser-signing';
+    export { messagePageCursor } from './transport/history-page.mts';` },
+  bundle: true, globalName: 'connector', outfile: path.join(extension, 'background.js') });
   context = await chromium.launchPersistentContext(path.join(root, 'profile'), {
     channel: 'chromium', headless: true, args: [
       '--disable-extensions-except=' + extension, '--load-extension=' + extension, '--no-proxy-server',
@@ -102,13 +104,13 @@ test('the installed connector reads three pages after its 400 with just one nati
     assert.deepEqual(await page.evaluate(() => identities.at(-1)), original);
     cursor = await worker.evaluate(async cursor => {
       const result = await provider.read({ operation: 'message-page', refreshMode: 'never',
-        parameters: { conversationId: '101', query: { limit: 2, cursor } } });
+        parameters: { conversationId: '101', query: { limit: 2, cursor: connector.messagePageCursor('101', cursor) } } });
       if (!result.success) throw new Error('message page refused');
       return result.data.continuation;
     }, cursor);
     assert.equal(cursor === null, i === 2);
   }
   assert.deepEqual(answers, [['page', 200], ['connector', 200], ['connector', 400],
-    ['messages', 200], ['messages', 200], ['messages', 200]]);
+    ...['9007199254740991', '899', '898'].map(id => [`/api2/v2/chats/101/messages?limit=2&id=${id}&order=desc`, 200])]);
   assert.deepEqual(await page.evaluate(() => identities), [original, original]);
 });

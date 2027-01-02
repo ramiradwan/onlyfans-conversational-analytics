@@ -8,6 +8,8 @@ import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
+import { cursorAt } from './message-site.mjs';
+import { marked } from './unread-marks.mjs';
 
 // Synthetic records and bounded observations.
 const context = { observedAt: '2026-10-01T00:00:00Z', creatorPlatformId: 'synthetic-account', conversationId: 'synthetic-chat' };
@@ -26,20 +28,25 @@ const metadata = { schema: 'connector-history-kind/v1', mapping_version: 'onlyfa
 test('optional conversation head fields retain the canonical boundary', () => {
   const conversation = { id: context.conversationId, platform_user_id: record.sender_platform_user_id,
     display_name: null, updated_at: context.observedAt, head_message_id: record.id, head_sent_at: context.observedAt };
-  assert.equal(normalizeSignerConversation(conversation, context).chat.chat_id, conversation.id);
+  const normalized = normalizeSignerConversation(conversation, context);
+  assert.equal(normalized.chat.chat_id, conversation.id);
+  assert.deepEqual(normalizeSignerConversation({ ...conversation, head_sender_platform_user_id: 'synthetic-sender' }, context), normalized);
+  for (const sender of [1, null, '', ' synthetic-sender']) {
+    assert.throws(() => normalizeSignerConversation({ ...conversation, head_sender_platform_user_id: sender }, context));
+  }
   assert.throws(() => normalizeSignerConversation({ ...conversation, head_message_id: 1 }, context));
   assert.throws(() => normalizeSignerConversation({ ...conversation, head_sent_at: 'synthetic-invalid' }, context));
 });
 
 test('reviewed prerelease pin binds all release coordinates', () => {
-  assert.equal(SIGNER_RELEASE.version, '0.6.0-rc.7');
-  assert.equal(SIGNER_RELEASE.tag, 'v0.6.0-rc.7');
-  assert.equal(SIGNER_RELEASE.release_id, 505863151);
-  assert.equal(SIGNER_RELEASE.asset_id, 980368178);
-  assert.equal(SIGNER_RELEASE.archive, 'local-authenticated-read-connector-0.6.0-rc.7.tgz');
-  assert.equal(SIGNER_RELEASE.sha256, '71316e1ac0d7e411b61981a0fd9ca98896e6c939835c7ea8ef0faaef3013c9b5');
-  assert.equal(SIGNER_RELEASE.source_revision, 'f265e9e31a78003e05e1ce9de207f3e5bc46dd17');
-  assert.equal(SIGNER_RELEASE.source_tree, '060d68818cd91cf9206927174068a7a62072d272');
+  assert.equal(SIGNER_RELEASE.version, '0.7.0-rc.1');
+  assert.equal(SIGNER_RELEASE.tag, 'v0.7.0-rc.1');
+  assert.equal(SIGNER_RELEASE.release_id, 506993543);
+  assert.equal(SIGNER_RELEASE.asset_id, 986328847);
+  assert.equal(SIGNER_RELEASE.archive, 'local-authenticated-read-connector-0.7.0-rc.1.tgz');
+  assert.equal(SIGNER_RELEASE.sha256, '04ba3bb0a3d3b7d2324f625004a903c1c3afb7cc096acbc6fb3b3aa712b11f51');
+  assert.equal(SIGNER_RELEASE.source_revision, '34e7a5c379038066d26ba7ea9109f2e91076483e');
+  assert.equal(SIGNER_RELEASE.source_tree, '608486258a2bba00bdf3ec67f13c2cfb9e537902');
 });
 
 test('archive tampering retains version but never acquires byte authorization', async () => {
@@ -67,7 +74,7 @@ test('installed provider delivers native synthetic per-record kinds in both read
     { id: '7002', fromUser: { id: '9002' }, chatUserId: '9002', text: '', postedAt: context.observedAt, responseType: 'message', systemType: 'call_ended' },
     { id: '7001', fromUser: { id: '9002' }, chatUserId: '9002', text: '', postedAt: context.observedAt, responseType: 'message', systemType: null },
   ] });
-  const request = { parameters: { conversationId: '7000' }, refreshMode: 'never' };
+  const request = { parameters: { conversationId: '7000', query: { cursor: cursorAt('7000') } }, refreshMode: 'never' };
   const read = await provider.read({ ...request, operation: 'message-page' });
   assert.equal(read.success, true);
   const changes = read.data.items.map(item => normalizeSignerMessage(item, { ...context,
@@ -122,7 +129,7 @@ test('kind-only changes stay ordered in the queue and passive replay keeps the l
 test('shipped coordinator commits every synthetic kind through its durable page path', async () => {
   const outbox = new DurableIngestOutbox({ storage: new InMemoryIngestionStorage(), creatorAccountId: 'synthetic-partition' });
   const state = await outbox.initialize();
-  const signer = { async read({ operation }) {
+  const signer = { read: marked(async ({ operation }) => {
     if (operation === 'identity') return { operation, success: true, data: { id: context.creatorPlatformId } };
     const items = operation === 'conversations'
       ? [{ id: context.conversationId, platform_user_id: record.sender_platform_user_id,
@@ -131,7 +138,7 @@ test('shipped coordinator commits every synthetic kind through its durable page 
         id: `synthetic-record-${index}`, event_kind: { ...structuredClone(metadata), kind } }));
     return { operation, success: true, data: { items, continuation: null,
       boundary: operation === 'conversations' ? 'inventory_end' : 'history_start' } };
-  } };
+  }) };
   const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer, now: () => context.observedAt,
     delay: async () => {}, configuration: () => ({ creator_account_id: 'synthetic-partition', config_revision: 'synthetic-config',
       history_acquisition: { enabled: true, consent_revision: 'synthetic-consent',

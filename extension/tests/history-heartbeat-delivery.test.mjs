@@ -7,6 +7,7 @@ import { DurableIngestOutbox as ReadOnlyDurableIngestOutbox } from '../transport
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
+import { marked } from './unread-marks.mjs';
 
 const variants = [
   { name: 'generic', Outbox: DurableIngestOutbox, Transport: AgentWebSocketClient },
@@ -45,14 +46,14 @@ async function rig({ Outbox, Transport }, { immediate = false, rejectFirstDrain 
     } } : {}),
     configuration: () => traversalConfiguration({ pages_per_wake: 20, enabled }),
     session: () => ({ ...transport.session, applied_config_revision: identity.appliedConfigRevision }),
-    signer: { async read({ operation }) {
+    signer: { read: marked(async ({ operation }) => {
       if (operation === 'identity') return { success: true, operation, data: { id: TRAVERSAL_CREATOR } };
       const items = operation === 'conversations'
         ? [{ id: '101', platform_user_id: '101', display_name: null, updated_at: TRAVERSAL_TIME }]
         : [{ id: '201', chat_id: '101', sender_platform_user_id: '101', text: 'Synthetic', sent_at: TRAVERSAL_TIME, direction: 'inbound' }];
       return { success: true, operation, data: { items, continuation: null,
         boundary: operation === 'conversations' ? 'inventory_end' : 'history_start' } };
-    } }, delay: async () => {} });
+    }) }, delay: async () => {} });
   await history.wake();
   await new Promise(resolve => setImmediate(resolve));
   await Promise.all(drains);
