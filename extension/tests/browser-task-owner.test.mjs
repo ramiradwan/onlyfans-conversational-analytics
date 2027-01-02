@@ -91,7 +91,7 @@ test('a returning creator needs a new browser observation after the setup draft 
   // Confirm losing the creator, then prove that same creator again.
   await h.confirm(null);
   await h.onboarding.browserTaskContext(firstAccess.task.journey_id);
-  await h.confirm();
+  await h.confirm(undefined, undefined, { answered_at: Date.now() });
   await assert.rejects(h.owner.attach(auth), /task_changed/);
 
   const freshAccess = { ...payload(), task: { ...firstAccess.task, task_id: id(32) },

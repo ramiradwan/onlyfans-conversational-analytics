@@ -7,6 +7,7 @@
 - Amended: 2026-11-12 (proposed: hosted pages never message the extension)
 - Amended: 2026-11-16 (confirmation belongs to one live document)
 - Amended: 2027-01-01 (pinned tab and startup)
+- Amended: 2027-01-02 (account when OnlyFans was already open)
 
 ## Decision
 
@@ -343,9 +344,57 @@ Keep one compatible observer per document across mode changes, updates and worke
 restarts. The extension registers persistent document-start scripts. Account,
 document and consent changes fence outstanding work. Revocation stops collection.
 
-Full agreement opens an inactive pin alongside ordinary tabs. Any signed-in tab
-can supply observations. A press on Open OnlyFans focuses an existing tab and
-its window or opens a background pin. Automatic actions leave ordinary tabs alone.
+A page names its account while it loads, so a script added to an open page can't
+learn it. Full agreement opens an inactive pin alongside ordinary tabs and alongside
+a user's pin that hasn't answered. Any signed-in tab can supply observations.
+Automatic actions leave ordinary tabs alone.
+
+A press that opens OnlyFans brings a tab and its window forward if that tab names the
+known account or, while none is known, if the site refused the session there. Otherwise
+it opens the pin in the background and leaves the user's tabs where they are. That pin
+comes forward if no account is known and its page reports such a refusal or names
+nobody within twenty seconds, because the user then has to look. A pin that opened
+without a press never comes forward. While no account is known, the setup page and
+Settings say what is missing and offer the press, also during the first setup. Both
+tell a loading pin, a pin or another open page that can't be read and a missing account
+apart. The first setup calls browser access ready only while an account is known. A
+pause shows the paused state with its button.
+
+One result says who is signed in: one account, nobody, pages that contradict each
+other, or no answer yet. The app's check, the words on the extension's pages and the
+choice of a tab read this result. Each answer carries its time: a name the time its
+request was sent, any other answer the time it arrived. A time is judged once, when it
+arrives or is read from storage. A name from ahead of the clock has no time, and a
+refusal from ahead of it gets the present time.
+
+All ordinary windows share one sign-in and all private windows another. For each of the
+two the extension keeps the time at which the site last refused the session: nobody is
+signed in, or a 401 on any other request. That time only moves forward, is stored
+together with the pages and outlives them. A name counts only if it was requested after
+it. Showing, replacing or closing a page changes nothing about it.
+
+Any other error belongs to its page. It blocks every account until a page in the same
+kind of window names one in a later request, and it ends with its page. A page that had
+itself named another account keeps blocking, and so does an answer without a time. Two
+different names always block. The connection to the app ends when this result names
+nobody after an answer about the account, or when a page names another account.
+
+A page the browser shows again, from the back/forward cache or after a preload, waits
+for its own account and supplies nothing until it has named it. Such a page reports
+that it is waiting, which doesn't end the confirmation another page holds. An answer
+still on its way to a preloaded page counts when it arrives. A page from the
+back/forward cache drops it. A preloaded page gets no reply from the extension, so it
+asks for its state again when it is shown.
+
+The extension records the one pin it opened and the script version the pin loaded
+for. Once the user activates or unpins that tab, it is the user's and the record
+ends. If an update replaces the script and the recorded pin's page hasn't answered,
+the pin loads once for that version. The record is written before the load, so
+another worker can't repeat it. The pin also loads again if its page has lost its
+account since that load and another ordinary tab names one, under the recovery limit
+below. The extension looks at the pin again after its last write, before it loads,
+removes or shows it. Until the pin answers, for at most twenty seconds, the extension
+says that OnlyFans is opening instead of asking for a sign-in.
 
 Only closing the pin itself stops automatic opening. A present pin clears that
 choice. Without a recorded choice the extension waits for a pin first. A window
@@ -356,8 +405,8 @@ A minute alarm waits for the paired app to acknowledge capture. It can open
 a missing pin when the browser is online, Full is active and site access is
 granted. A user can also open a pin offline.
 Pause preserves the opportunity. Only an existing or successfully opened pin
-uses it. Worker restarts preserve it. If another running pin arrives later,
-the extension removes its extra pin only if it was never active.
+uses it. Worker restarts preserve it. If another running pin has reported the
+account, the extension removes its own pin only if it was never active.
 
 While a pin runs, recovery leaves other pins alone. Otherwise it prefers an
 eligible pin already at the start page, then the first eligible pin. Discarded

@@ -7,7 +7,7 @@ import { buildOperationRequest, encodeMessageContinuation, parseTypedResponse } 
 import { CAPTURE_LIMITS } from '../capture/delivery-queue.mts';
 import { readBoundedJson } from '../capture/bounded-json.mts';
 import { isCaptureObservation, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
-import { createProvisioningCompanionGuard } from '../runtime/provisioning-companion-guard.mts';
+import { createPageIdentity } from '../capture/page-identity.mts';
 import { messagePageCursor } from '../transport/history-page.mts';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
@@ -490,32 +490,27 @@ test('identity refresh reports only the current document observation and stops w
 });
 
 test('navigation and transient identity failures fence capture without closing the companion', async () => {
-  let listener, invalidations = 0;
-  createProvisioningCompanionGuard({
-    chromeApi: { runtime: { id: 'synthetic-extension-id', onMessage: { addListener(fn) { listener = fn; } } } },
-    companionClient: { invalidate() { invalidations += 1; } },
-    configuredPlatformIdentity: () => 'creator-a',
-  }).register();
-  const sender = { id: 'synthetic-extension-id', frameId: 0, url: 'https://onlyfans.com/my/chats',
-    tab: { id: 17 }, documentId: 'document-a', documentLifecycle: 'active' };
+  const worker = identityNavigation(), answers = [];
+  worker.identity.onAnswer(account => answers.push(account));
   const h = harness();
   let delivered = 0;
-  const relay = () => { while (delivered < h.posts.length) listener(h.posts[delivered++], sender); };
-  await h.respond('/api2/v2/users/me', { id: 'creator-a' }); relay();
+  const relay = async () => { while (delivered < h.posts.length) await worker.dispatch(h.posts[delivered++]); };
+  await h.respond('/api2/v2/users/me', { id: 'creator-a' }); await relay();
   for (let index = 0; index < 10; index += 1) {
     h.window.history.pushState(null, '', `/my/chats/chat/${index}`);
     h.control('refresh_identity');
     await h.respond('/api2/v2/users/me', {}, 503);
     await h.respond('/api2/v2/chats', { list: [chat] });
-    relay();
+    await relay();
     assert.equal(h.captures().length, 0);
-    await h.respond('/api2/v2/users/me', { id: 'creator-a' }); relay();
+    await h.respond('/api2/v2/users/me', { id: 'creator-a' }); await relay();
   }
-  assert.equal(invalidations, 0);
-  await h.respond('/api2/v2/users/me', {}, 401); relay();
-  assert.equal(invalidations, 1, 'an observed authentication refusal still closes the channel');
-  await h.respond('/api2/v2/users/me', { id: 'creator-b' }); relay();
-  assert.equal(invalidations, 2, 'an actual account switch still closes the channel');
+  assert.deepEqual([...new Set(answers)], ['creator-a']);
+  await h.respond('/api2/v2/users/me', {}, 401); await relay();
+  assert.equal(answers.at(-1), null, 'an observed authentication refusal still closes the channel');
+  await h.respond('/api2/v2/users/me', { id: 'creator-b' }); await relay();
+  assert.equal(answers.at(-1), 'creator-b', 'an actual account switch still closes the channel');
+  worker.identity.unregister();
 });
 
 test('a response begun under account A cannot become a capture under account B', async () => {
@@ -895,14 +890,72 @@ for (const lifecycle of ['new-document', 'bfcache', 'prerender', 'withdraw_ident
     await pending; await flush();
     await h.respond('/api2/v2/chats', { list: [chat] });
     oldSocket.emit({ type: 'new_message', data: message });
-    assert.equal(h.captures().length, 0);
+    // The site answers a preloaded page's open question only now, so that answer is current.
+    const answered = lifecycle === 'prerender' ? 1 : 0;
+    assert.equal(h.captures().length, answered);
     await h.respond('/api2/v2/users/me', { id: 'synthetic-creator' });
     oldSocket.emit({ type: 'new_message', data: message });
-    assert.equal(h.captures().length, 0, 'a retired socket never regains authority');
+    assert.equal(h.captures().length, answered, 'a retired socket never regains authority');
     new h.window.WebSocket('wss://ws2.onlyfans.com/ws').emit({ type: 'new_message', data: message });
-    assert.equal(h.captures().length, 1);
+    assert.equal(h.captures().length, answered + 1);
   });
 }
+
+for (const lifecycle of ['bfcache', 'prerender']) {
+  test(`${lifecycle} says that the page only waits for its account, until it hears anything`, async () => {
+    const said = ({ type, prior_account_id: prior, answered_at: at }) => [type.split('.').at(-1), prior, at !== undefined];
+    for (const [type, path, body, status] of [['reset', null], ['reset', '/api2/v2/users/me', {}, 500],
+      ['update', '/api2/v2/users/me', {}, 401], ['reset', '/api2/v2/chats', {}, 401]]) {
+      const h = harness('full', true, lifecycle === 'prerender');
+      const show = () => { if (lifecycle === 'prerender') h.activate(); else h.event('pageshow', { persisted: true }); };
+      show();
+      assert.equal(h.posts.some(post => post.type.startsWith('ofca.provisioning.identity.')), false, 'the page has heard nothing');
+      await h.respond('/api2/v2/users/me', { id: 'synthetic-creator' });
+      show();
+      assert.deepEqual(said(h.posts.at(-1)), ['reset', 'synthetic-creator', false]);
+      h.control('refresh_identity');
+      assert.deepEqual(said(h.posts.at(-1)), ['reset', 'synthetic-creator', false]);
+      if (path) await h.respond(path, body, status); else h.control('withdraw_identity');
+      assert.deepEqual(said(h.posts.at(-1)), [type, 'synthetic-creator', path !== null], 'any later answer has a time');
+      h.control('refresh_identity');
+      assert.deepEqual(h.posts.at(-1), h.posts.at(-2));
+    }
+  });
+  test(`${lifecycle} repeats a sign-out with the time it was heard`, async () => {
+    const h = harness('full', true, lifecycle === 'prerender');
+    await h.respond('/api2/v2/users/me', {}, 401);
+    const { page_epoch: earlier, ...heard } = h.posts.at(-1);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (lifecycle === 'prerender') h.activate(); else h.event('pageshow', { persisted: true });
+    const { page_epoch: current, ...repeated } = h.posts.at(-1);
+    assert.deepEqual(repeated, heard);
+    assert.equal(heard.authenticated_profile, null);
+    assert.notEqual(current, earlier);
+  });
+}
+
+test('a name has the time of its request, any other answer the time it arrived', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const posts = [], identity = createPageIdentity('full', post => posts.push(post));
+  identity.resume();
+  const read = (sequence, body) => identity.updateCreatorIdentity('/api2/v2/users/me', body, sequence, identity.requestOwnership());
+  const last = () => { identity.refreshIdentity(); assert.deepEqual(posts.at(-1), posts.at(-2), 'a repeated answer keeps its time'); return posts.at(-1).answered_at; };
+  const first = identity.startIdentityRead();
+  t.mock.timers.setTime(2000); read(first, { id: 'creator-a' });
+  assert.equal(last(), 1000);
+  for (const [time, status] of [[3000, 500], [4000, 401]]) {
+    const sequence = identity.startIdentityRead();
+    t.mock.timers.setTime(time); identity.failIdentity(sequence, status);
+    assert.equal(last(), time);
+  }
+  t.mock.timers.setTime(5000); identity.withdrawIdentity();
+  assert.equal(last(), 5000);
+  const older = identity.startIdentityRead();
+  t.mock.timers.setTime(6000);
+  const newer = identity.startIdentityRead();
+  t.mock.timers.setTime(7000); read(older, { id: 'creator-a' }); identity.failIdentity(newer, 400);
+  assert.equal(last(), 5000, 'the name from the older request');
+});
 
 test('ordinary pageshow preserves live confirmation and passive resets cancel pending identity reads', async () => {
   const h = harness(); await h.respond('/api2/v2/users/me', { id: 'synthetic-creator' });

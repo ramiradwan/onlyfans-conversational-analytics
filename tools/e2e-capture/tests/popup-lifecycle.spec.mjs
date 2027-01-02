@@ -206,7 +206,7 @@ const workerSource = () => `
 
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message.type === 'ofca.ui.snapshot') reply({ ok: true, result: { status: {
-      consent: { mode: state.mode },
+      consent: { mode: state.mode }, observer: { attachment: 'ready', closed: false, account: 'known' },
       phase: state.mode === 'full' ? (state.paired ? 'full' : 'identity') : state.mode,
       reload_required: false, brain_reachable: state.paired,
       capture_control_owner: client.captureControlOwner(), onlyfans_permission: true, local_service_permission: true,

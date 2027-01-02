@@ -40,7 +40,10 @@ test('pairing comparison is a new requirement; waiting and retry keep the connec
 
 test('site access, creator sign-in, extension status, tab activity and analysis remain separate requirements', () => {
   assert.equal(requirement({ status: { consent: { mode: 'full' }, phase: 'permission_required' } }).requirement, 'site-access');
-  assert.equal(requirement({ pairing: { state: 'setup_incomplete' } }).requirement, 'creator-account');
+  for (const account of ['missing', 'waiting', 'silent', 'unread']) for (const state of ['setup_incomplete', 'unpaired', 'paired']) {
+    assert.equal(requirement({ status: { consent: { mode: 'full' }, phase: 'identity', observer: { account } },
+      pairing: { state } }).requirement, 'creator-account', 'one step, also while the tab loads');
+  }
   assert.equal(requirement({ pairing: { state: 'unavailable' } }).requirement, 'extension-connection');
   assert.equal(requirement({ status: { consent: { mode: 'full' }, delivery: {
     transport_state: 'authenticated', browser_tab_sleeping: true } } }).requirement, 'creator-tab');

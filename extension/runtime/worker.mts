@@ -32,14 +32,12 @@ import type { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import type { RuntimeOptions } from '../transport/read-only-agent-runtime.mts';
 import type { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import type { accountDatabaseName, expirePendingBodies } from '../transport/read-only-indexeddb-ingestion-storage.mts';
-import type { createProvisioningCompanionGuard } from './provisioning-companion-guard.mts';
 
 interface WorkerVariant {
   createRuntime(options: Omit<RuntimeOptions, 'ingestionStorageFactory' | 'outboxFactory'>): AgentRuntime;
   SocketClient: typeof ReadOnlyAgentWebSocketClient;
   accountDatabaseName: typeof accountDatabaseName;
   expirePendingBodies: typeof expirePendingBodies;
-  provisioningGuard?: typeof createProvisioningCompanionGuard;
 }
 
 export function startWorker(variant: WorkerVariant) {
@@ -50,6 +48,8 @@ export function startWorker(variant: WorkerVariant) {
     if (deliverySignalTimer !== null) return;
     deliverySignalTimer = setTimeout(() => { deliverySignalTimer = null; companionClient.notifySurfaces(); }, 1_000);
   };
+  const openCreator = () => consentController.state.mode === 'full'
+    ? consentController.observer.openPin(true).catch(() => openCreatorAccount()) : openCreatorAccount();
   const companionClient = createCompanionClient({
     accountDatabaseName: variant.accountDatabaseName,
     allowsFull: () => consentController?.state.mode === 'full',
@@ -58,7 +58,7 @@ export function startWorker(variant: WorkerVariant) {
     allowsControl: () => (consentController?.phase === 'paused' && consentController.state.resume_mode === 'full')
       || (consentController?.phase === 'identity' && consentController.state.mode === 'full'),
     onControl: (action): unknown => action.startsWith('browser.open.')
-      ? openBrowserControl(action, { openSurface, openCreatorAccount }) : applyControl(consentController, action),
+      ? openBrowserControl(action, { openSurface, openCreatorAccount: openCreator }) : applyControl(consentController, action),
     onBrowserTask: (payload, controls) => pairedBrowserTasks.run(payload, controls),
     onBrowserTaskEnd: end => pairedBrowserTasks.end(end),
     onBrowserTaskWaiting: (kind, value) => browserAuth.waiting(kind, value),
@@ -111,15 +111,7 @@ export function startWorker(variant: WorkerVariant) {
     allowsIdentity: () => consentController?.state.mode === 'full'
       && ['identity', 'full'].includes(consentController.phase),
   });
-  const provisioningCompanionGuard = variant.provisioningGuard?.({
-    chromeApi: chrome,
-    companionClient,
-    configuredPlatformIdentity: () => agentRuntime.configuration?.activeDocument
-      ?.history_acquisition?.authorized_platform_creator_id ?? null,
-  });
-  if (!provisioningCompanionGuard) {
-    provisioningIdentityBridge.onAuthorityInvalidated(() => companionClient.invalidate());
-  }
+  provisioningIdentityBridge.onAnswer(accountId => companionClient.keepFor(accountId));
   const captureIngestion = new DeliveryCaptureIngestionService({
     runtime: agentRuntime,
     diagnostics: captureDiagnostics,
@@ -221,7 +213,6 @@ export function startWorker(variant: WorkerVariant) {
     writable: false,
   });
 
-  provisioningCompanionGuard?.register();
   captureMessageBridge.register();
   legalActivationController.register();
   consentController.register();
@@ -268,7 +259,7 @@ export function startWorker(variant: WorkerVariant) {
   const browserAuth = createBrowserAuth({ chromeApi: chrome, hostedOrigin: onboardingHostedOrigin, onRemoved: observePopupRemoval, onLifecycle: observePopupLifecycle, onCreated: observePopupCreation, onStage: observeSignInStage });
   const browserTaskOwner = createBrowserTaskOwner({ chromeApi: chrome, onboarding,
     authorizationSnapshot: () => legalActivationController.authorizationSnapshot(),
-    identityBridge: provisioningIdentityBridge, openCreatorAccount, authentication: browserAuth });
+    identityBridge: provisioningIdentityBridge, openCreatorAccount: openCreator, authentication: browserAuth });
   const pairedBrowserTasks = createPairedBrowserTasks({ owner: browserTaskOwner, authentication: browserAuth });
   const desktopPort = registerDesktopPort({
     chromeApi: chrome,
@@ -276,6 +267,7 @@ export function startWorker(variant: WorkerVariant) {
     companion: companionClient,
     owner: browserTaskOwner,
     onPaired: () => consentController.pairingCompleted(),
+    awaitsAccount: () => consentController.observer.awaitsAnswer,
     stages: { begin: stageBegin, mark: stageMark, flush: stageFlush },
     changeSources: [
       Object.assign((changed: () => void) => consentController.subscribe(changed), { label: 'consent' }),
@@ -295,6 +287,6 @@ export function startWorker(variant: WorkerVariant) {
     controlQueue, provisioningIdentityBridge, captureIngestion, captureMessageBridge, previewMetrics,
     activationEvidenceStore, legalConsentAuthorization, legalActivationController,
     legalActivationAuditSnapshot, agentDiagnosticSnapshot, onboarding, browserAuth, browserTaskOwner,
-    pairedBrowserTasks, desktopPort, consentController, provisioningCompanionGuard,
+    pairedBrowserTasks, desktopPort, consentController,
   };
 }

@@ -10,7 +10,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const event = () => { const listeners = new Set(); return { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn), emit: value => { for (const fn of listeners) fn(value); } }; };
 const sender = (change = {}) => ({ origin: ORIGIN, url: ORIGIN + '/browser-tasks#presentation=' + id(4), documentId: 'document-1', frameId: 0, tab: { id: 12, windowId: 4 }, ...change });
 
-function harness(t, { endedGraceMs } = {}) {
+function harness(t, { endedGraceMs, awaitsAccount } = {}) {
   const onConnectExternal = event(), session = {}, subscribers = new Set();
   const calls = { attach: 0, reads: 0, open: 0, pair: 0, cancel: 0, auth: 0, closeDocument: 0, retired: [] };
   const tabs = new Map([[12, { url: sender().url, windowId: 4 }], [13, { url: sender().url, windowId: 4 }]]);
@@ -31,7 +31,7 @@ function harness(t, { endedGraceMs } = {}) {
       await guard(); await authentication.betweenGuards(); await guard(); calls.auth++;
       authStatus.state = 'opening';
     }, async retire(value) { calls.retired.push(value); } };
-  const portOwner = registerDesktopPort({ chromeApi, companion, owner, authentication, now: () => clock, endedGraceMs }); portOwner.register();
+  const portOwner = registerDesktopPort({ chromeApi, companion, owner, authentication, now: () => clock, endedGraceMs, awaitsAccount }); portOwner.register();
   t.after(() => portOwner.unregister());
   function connect(admission = sender()) {
     const port = { name: DESKTOP_PORT_NAME, sender: admission, onMessage: event(), onDisconnect: event(), sent: [], disconnected: false,
@@ -526,4 +526,29 @@ test('a change during a desktop read suppresses the obsolete observation and pub
   await tick();
   assert.deepEqual(port.sent.filter(message => message.type === 'state')
     .map(message => message.observation.revision), [2]);
+});
+
+test('a missing account is reported only when no page is still loading to name it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settle = async () => { for (let turn = 0; turn < 6; turn++) await new Promise(setImmediate); };
+  for (const shown of [null, 'needs-permission']) for (const end of ['account', 'no account', 'time']) {
+    let waiting = true;
+    const h = harness(t, { awaitsAccount: () => waiting }), port = h.connect();
+    const states = () => port.sent.filter(message => message.type === 'state').map(message => message.observation.state);
+    h.next.state = shown ?? 'needs-account';
+    port.onMessage.emit({ type: 'attach', payload: h.value }); await settle();
+    h.next.state = 'needs-account'; h.next.revision++; h.portOwner.changed(); await settle();
+    const before = shown === null ? [] : [shown];
+    assert.deepEqual(states(), before);
+    if (end === 'time') {
+      // The first state is due before the helper gives up on the extension after 5 seconds.
+      t.mock.timers.tick(4900); await settle();
+      assert.deepEqual(states(), shown === null ? ['needs-account'] : before);
+      continue;
+    }
+    waiting = false;
+    if (end === 'account') { h.next.state = 'ready'; h.next.creator_account_id = 'creator-test'; h.next.revision++; }
+    h.portOwner.changed(); await settle();
+    assert.deepEqual(states(), [...before, end === 'account' ? 'ready' : 'needs-account']);
+  }
 });

@@ -1,32 +1,47 @@
 import { CONSENT_STORAGE_KEY } from './consent-state.mts';
 import { OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 import type { DropCounters } from '../transport/acquisition-types.mts';
+import type { SignedIn } from '../transport/provisioning-identity.mts';
 import type { QueueDrops } from '../capture/content-reports.mts';
 import { isRecord } from '../contracts/values.mts';
 import { SerialExecutor } from './operation-scope.mts';
+import { bringForward } from './creator-navigation.mts';
 import { CAPTURE_CONTROLLER_VERSION, PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION, isPageStatus, type PageStatus, type CaptureMode } from '../capture/envelopes.mts';
 
 export const TAB_CLOSED_KEY = 'onlyfans_tab_closed';
 const SESSION_KEY = 'onlyfans_tab_session';
+const OWN_PIN_KEY = 'onlyfans_own_pin';
 const SITE = 'https://onlyfans.com/';
+const LOAD_INTERVAL_MS = 900_000;
+// Below the worker's 30-second idle limit, so the timer ends in the same worker.
+const ANSWER_WAIT_MS = 20_000;
 interface TabSession {
   ids: number[]; // Site pins only. Removal events carry no URL or pinned flag.
   touched: number[];
   startup: boolean;
-  fallback?: number;
+  reopened?: boolean; // No pin has been seen in this browser session yet.
   lastLoad?: number;
   quiet?: boolean;
   browserSession?: string;
 }
+// The pin this extension opened, until the user uses it. The script is the
+// controller version it last loaded for.
+interface OwnPin { id: number; script: string }
+function isOwnPin(value: unknown): value is OwnPin {
+  return isRecord(value) && Number.isInteger(value.id) && typeof value.script === 'string';
+}
+const NO_ANSWER: SignedIn = { accountId: null, tabs: new Map() };
 const sleeping = (tab: chrome.tabs.Tab) => tab.discarded || tab.frozen || tab.status === 'unloaded';
 type Scheduler = Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'>;
 interface ObserverOptions {
   chromeApi: typeof chrome;
   scheduler?: Scheduler;
   changed?: () => void;
+  signedIn?: (() => Promise<SignedIn>) | undefined;
 }
 interface ObservedTab {
   id: number;
+  loading: boolean;
   errorPage?: boolean;
   discarded: boolean;
   frozen: boolean;
@@ -52,7 +67,7 @@ function silenceHook(current: string, type: string, version: number, action: str
 
 function observedTab(id: number, tab: chrome.tabs.Tab, prior?: ObservedTab): ObservedTab {
   // Chrome's Tab.status describes page loading and must never overwrite observer status.
-  return { ...prior, id, discarded: tab.discarded || tab.status === 'unloaded', frozen: tab.frozen,
+  return { ...prior, id, loading: tab.status === 'loading', discarded: tab.discarded || tab.status === 'unloaded', frozen: tab.frozen,
     status: prior?.status ?? null, document_id: prior?.document_id ?? null };
 }
 
@@ -66,6 +81,7 @@ export class DocumentObserverCoordinator {
   private readonly chrome: typeof chrome;
   private readonly scheduler: Scheduler;
   private readonly changed: () => void;
+  private readonly signedIn: () => Promise<SignedIn>;
   private readonly operations = new SerialExecutor();
   private tabs = new Map<number, ObservedTab>();
   private mode: CaptureMode | null = null;
@@ -78,19 +94,27 @@ export class DocumentObserverCoordinator {
   private readonly touched = new Set<number>();
   private revision = 0;
   private session: TabSession | null = null;
+  private own: OwnPin | null = null;
+  private opening: { id: number; loading: boolean; show: boolean; timer: number } | null = null;
   private started = false;
+
+  /** A pin opened here is loading and has not answered yet. */
+  get awaitsAnswer() { return this.opening !== null; }
 
   private async load() {
     if (!this.session) {
-      const [local, session] = await Promise.all([this.chrome.storage.local.get([TAB_CLOSED_KEY, CONSENT_STORAGE_KEY]),
+      const [local, session] = await Promise.all([
+        this.chrome.storage.local.get([TAB_CLOSED_KEY, CONSENT_STORAGE_KEY, OWN_PIN_KEY]),
         this.chrome.storage.session?.get([SESSION_KEY])]);
       this.closed = local[TAB_CLOSED_KEY] !== false;
+      const own: unknown = local[OWN_PIN_KEY];
+      this.own = isOwnPin(own) ? own : null;
       const saved = session?.[SESSION_KEY] as TabSession | undefined;
       // Chromium can restore an empty session after a forced exit without onStartup.
       const prior: unknown = local[CONSENT_STORAGE_KEY];
       const startup = !!this.chrome.storage.session && isRecord(prior)
         && (prior.mode === 'full' || (prior.mode === 'paused' && prior.resume_mode === 'full'));
-      this.session = saved ?? { ids: [], touched: [], startup };
+      this.session = saved ?? { ids: [], touched: [], startup, reopened: true };
       for (const id of this.session.touched) this.touched.add(id);
     }
     return this.session;
@@ -99,7 +123,15 @@ export class DocumentObserverCoordinator {
   private async save(state: TabSession) {
     if (this.deleting) return;
     state.touched = state.ids.filter(id => this.touched.has(id));
+    // A pin she has used is hers, also after an update clears the session.
+    if (this.own && this.touched.has(this.own.id)) await this.setOwn(null);
     await this.chrome.storage.session?.set({ [SESSION_KEY]: state });
+  }
+
+  private async setOwn(own: OwnPin | null) {
+    if (this.deleting) return;
+    this.own = own;
+    await this.chrome.storage.local.set({ [OWN_PIN_KEY]: own });
   }
 
   private async setClosed(value: boolean) {
@@ -128,19 +160,21 @@ export class DocumentObserverCoordinator {
         state.ids.push(id);
         state.startup = false;
         await this.setClosed(false);
-      } else if (state.fallback === id) delete state.fallback;
+      } else if (this.own?.id === id) await this.setOwn(null);
       await this.save(state);
     });
   }
 
-  private removed(id: number, closedPin: boolean) {
+  private removed(id: number, closedPin: boolean, closingWindow = false) {
     ++this.revision;
     this.tabs.delete(id);
     this.touched.delete(id);
+    if (this.opening?.id === id) this.endOpening();
     this.event(async state => {
       if (!state.ids.includes(id)) return;
       state.ids = state.ids.filter(value => value !== id);
-      if (state.fallback === id) delete state.fallback;
+      // A closing browser restores its pins in the next session.
+      if (this.own?.id === id && !closingWindow) await this.setOwn(null);
       if (closedPin && !state.ids.length) await this.setClosed(true);
       await this.save(state);
     });
@@ -166,33 +200,130 @@ export class DocumentObserverCoordinator {
     this.tabs = discovered;
     if (!this.deleting) {
       const state = await this.load();
+      if (this.own && !(state.reopened && !pins.length)) {
+        // A restored pin has a new id. Two pins leave open which one is ours.
+        const id = pins.includes(this.own.id) ? this.own.id
+          : state.reopened && pins.length === 1 && tabs.some(tab => tab.pinned && tab.url === SITE) ? pins[0] : undefined;
+        if (id !== this.own.id) await this.setOwn(id === undefined ? null : { ...this.own, id });
+      }
       if (pins.length) {
         state.ids = pins;
         state.startup = false;
+        state.reopened = false;
         await this.setClosed(false);
       }
       await this.save(state);
     }
-    return tabs.filter(tab => tab.pinned);
+    return tabs;
   }
 
-  private async createPin(generation: number, automatic?: () => Promise<boolean>) {
-    const state = await this.load();
+  private async createPin(generation: number, automatic?: () => Promise<boolean>, show = false) {
     const revision = this.revision;
     const window = await this.chrome.windows.getLastFocused({ windowTypes: ['normal'] });
     if (window.type !== 'normal' || window.incognito || window.id === undefined) return;
-    const tabs = await this.chrome.tabs.query({ url: [ONLYFANS_ORIGIN_PATTERN] });
-    if (tabs.some(tab => tab.pinned) || (automatic && !await automatic())
-      || !await this.mayLoad(generation, !!automatic) || revision !== this.revision) return;
+    if (automatic) {
+      const tabs = await this.chrome.tabs.query({ url: [ONLYFANS_ORIGIN_PATTERN] });
+      if (tabs.some(tab => tab.pinned) || !await automatic()) return;
+    }
+    if (!await this.mayLoad(generation, !!automatic) || (automatic && revision !== this.revision)) return;
     const tab = await this.chrome.tabs.create({ url: SITE, pinned: true, active: false, windowId: window.id });
-    if (automatic && tab.id !== undefined) state.fallback = tab.id;
+    if (tab.id === undefined) return;
+    await this.setOwn({ id: tab.id, script: CAPTURE_CONTROLLER_VERSION });
+    this.expectAnswer(tab.id, true, show);
   }
 
-  openPin() {
+  /** Our pin as it is now, unless the user has clicked on it, unpinned it or gone somewhere. */
+  private async ownTab(id: number) {
+    const tab = await this.chrome.tabs.get(id);
+    return this.own?.id === id && tab.pinned && !tab.active && !this.touched.has(id)
+      && ownedUrl(tab.pendingUrl || tab.url) ? tab : null;
+  }
+
+  private async reloadPin(id: number, generation: number, automatic = true, show = false) {
+    if (!await this.mayLoad(generation, automatic) || !await this.ownTab(id)) return false;
+    // Written before the load, so a later worker can't repeat it. She may use the tab or pause meanwhile.
+    await this.setOwn({ id, script: CAPTURE_CONTROLLER_VERSION });
+    if (!await this.ownTab(id) || generation !== this.generation) return false;
+    this.expectAnswer(id, false, show);
+    await this.chrome.tabs.update(id, { url: SITE });
+    return true;
+  }
+
+  private expectAnswer(id: number, loading = false, show = false) {
+    if (this.opening) this.scheduler.clearTimeout(this.opening.timer);
+    this.opening = { id, loading, show,
+      timer: this.scheduler.setTimeout(() => { void this.settle(); }, ANSWER_WAIT_MS) };
+  }
+
+  private endOpening() {
+    const opening = this.opening;
+    if (opening) this.scheduler.clearTimeout(opening.timer);
+    this.opening = null;
+    return opening;
+  }
+
+  /** Our pin has answered or had its time. After a press it comes forward, unless an account is known or it named one. */
+  private async settle() {
+    const opening = this.endOpening();
+    this.changed();
+    if (!opening?.show) return;
+    try {
+      const { accountId, tabs } = await this.signedIn();
+      if (accountId !== null || tabs.get(opening.id)?.says === 'account') return;
+      const tab = await this.ownTab(opening.id);
+      if (tab && this.mode && !this.paused) await bringForward(this.chrome, tab);
+    } catch { /* The user has closed it. */ }
+  }
+
+  /** Loads our pin again when only another load can make its page name the account. */
+  private async renewPin(state: TabSession, generation: number) {
+    const own = this.own;
+    if (!own || !state.ids.includes(own.id)) return false;
+    const { tabs } = await this.signedIn();
+    const answer = tabs.get(own.id);
+    if (own.script !== CAPTURE_CONTROLLER_VERSION) {
+      if (answer === undefined) {
+        const tab = await this.chrome.tabs.get(own.id);
+        return tab.status !== 'loading' && !tab.pendingUrl && await this.reloadPin(own.id, generation);
+      }
+      await this.setOwn({ ...own, script: CAPTURE_CONTROLLER_VERSION });
+    }
+    // Another page names an account, and ours has lost the one it could name since it last loaded.
+    const { lastLoad = 0 } = state;
+    if ((answer?.endedAt ?? 0) <= lastLoad || ![...tabs.values()].some(({ says }) => says === 'account')
+      || Date.now() - lastLoad < LOAD_INTERVAL_MS || !await this.mayLoad(generation)) return false;
+    state.lastLoad = Date.now();
+    await this.save(state);
+    return this.reloadPin(own.id, generation);
+  }
+
+  /** A page has answered, or its answer no longer holds. */
+  identityChanged() {
+    this.event(async state => {
+      if (this.opening?.loading && (await this.signedIn()).tabs.get(this.opening.id)?.says) await this.settle();
+      await this.renewPin(state, this.generation);
+    });
+  }
+
+  /** A press brings a tab forward only where the user can go on. Otherwise our pin loads behind this page. */
+  openPin(pressed = false) {
     const generation = this.generation;
     return this.operations.run(async () => {
-      await this.createPin(generation);
-      if (!(await this.discover()).length) throw new Error('attachment_unavailable');
+      const tabs = await this.discover();
+      const own = this.own && tabs.find(tab => tab.id === this.own?.id);
+      const { accountId, tabs: answers } = await this.signedIn();
+      const says = (tab: chrome.tabs.Tab) => answers.get(tab.id ?? -1)?.says;
+      if (pressed) {
+        const shown = tabs.filter(tab => accountId !== null ? says(tab) === 'account' : says(tab) === 'nobody' && tab !== own);
+        if (await bringForward(this.chrome, shown.find(tab => tab.active) ?? shown.find(tab => !tab.pinned) ?? shown[0])) return;
+      }
+      // A pin of hers that has answered will also report a later sign-in.
+      if (pressed || !tabs.some(tab => tab.pinned && (tab === own ? says(tab) === 'account' : says(tab)))) {
+        if (own?.id === undefined) await this.createPin(generation, undefined, pressed);
+        else if (this.opening) this.opening.show ||= pressed;
+        else await this.reloadPin(own.id, generation, false, pressed);
+      }
+      if (!(await this.discover()).some(tab => tab.pinned)) throw new Error('attachment_unavailable');
     });
   }
 
@@ -207,20 +338,20 @@ export class DocumentObserverCoordinator {
     return this.operations.run(async () => {
       if (this.deleting) return;
       const state = await this.load();
-      const pins = await this.discover();
+      const revision = this.revision;
+      const pins = (await this.discover()).filter(tab => tab.pinned);
       if (this.closed || !await this.mayLoad(generation)) return;
       if (state.startup && !pins.length && await confirmed()) return this.createPin(generation, confirmed);
-      const id = state.fallback;
+      if (await this.renewPin(state, generation)) return;
+      const id = this.own?.id;
+      const { tabs: answers } = await this.signedIn();
       const running = pins.filter(t => t.id !== undefined && !sleeping(t) && t.status === 'complete'
         && !t.pendingUrl && !this.tabs.get(t.id)?.errorPage);
-      if (id !== undefined && running.some(t => t.id !== id)) {
-        const revision = this.revision;
-        const tab = await this.chrome.tabs.get(id);
-        if (tab.pinned && !tab.active && !this.touched.has(id)
-          && revision === this.revision && generation === this.generation) {
-          state.ids = state.ids.filter(value => value !== id);
-          delete state.fallback;
+      if (id !== undefined && running.some(t => t.id !== undefined && t.id !== id && answers.get(t.id)?.says === 'account')) {
+        if (await this.ownTab(id) && revision === this.revision && generation === this.generation) {
           await this.chrome.tabs.remove(id);
+          state.ids = state.ids.filter(value => value !== id);
+          await this.setOwn(null);
           await this.save(state);
         }
         return;
@@ -228,7 +359,7 @@ export class DocumentObserverCoordinator {
       if (running.length) return;
       const candidates = pins.filter(tab => this.recoverable(tab));
       const lost = candidates.find(tab => tab.url === SITE) ?? candidates[0];
-      if (lost?.id === undefined || (state.lastLoad !== undefined && Date.now() - state.lastLoad < 900_000)
+      if (lost?.id === undefined || (state.lastLoad !== undefined && Date.now() - state.lastLoad < LOAD_INTERVAL_MS)
         || !await confirmed() || !await this.mayLoad(generation)) return;
       state.lastLoad = Date.now();
       await this.save(state);
@@ -256,10 +387,11 @@ export class DocumentObserverCoordinator {
       await this.chrome.tabs.update(id, { url: SITE });
     });
   }
-  constructor({ chromeApi, scheduler = globalThis, changed = () => {} }: ObserverOptions) {
+  constructor({ chromeApi, scheduler = globalThis, changed = () => {}, signedIn = () => Promise.resolve(NO_ANSWER) }: ObserverOptions) {
     this.chrome = chromeApi;
     this.scheduler = scheduler;
     this.changed = changed;
+    this.signedIn = signedIn;
   }
 
   private async bounded<T>(work: Promise<T>, ms = 1000) {
@@ -276,6 +408,7 @@ export class DocumentObserverCoordinator {
     this.chrome.windows?.onRemoved?.addListener(() => this.event(async state => {
       if ((await this.chrome.windows.getAll({ windowTypes: ['normal'] })).length) return;
       state.startup = true;
+      state.reopened = true;
       delete state.quiet;
       delete state.browserSession;
       await this.save(state);
@@ -296,6 +429,7 @@ export class DocumentObserverCoordinator {
         this.track(tab);
       }
       const next = observedTab(id, tab, prior);
+      if (change.status === 'loading' && this.opening?.id === id) this.opening.loading = true;
       if (change.status === 'loading' || change.url) {
         next.errorPage = false;
         next.pending_document_id = prior?.document_id ?? prior?.pending_document_id ?? null;
@@ -313,7 +447,7 @@ export class DocumentObserverCoordinator {
         void this.operations.run(() => this.attach(id, generation)).catch(() => undefined);
       }
     });
-    this.chrome.tabs?.onRemoved?.addListener((id, info) => this.removed(id, info?.isWindowClosing === false));
+    this.chrome.tabs?.onRemoved?.addListener((id, info) => this.removed(id, info?.isWindowClosing === false, info?.isWindowClosing));
     this.chrome.tabs?.onActivated?.addListener(({ tabId }) => {
       this.touched.add(tabId);
       this.event(async state => { if (state.ids.includes(tabId)) await this.save(state); });
@@ -324,6 +458,7 @@ export class DocumentObserverCoordinator {
       if (this.touched.has(removed)) this.touched.add(added);
       const generation = this.generation;
       void this.operations.run(async () => {
+        if (this.own?.id === removed) await this.setOwn({ ...this.own, id: added });
         await this.discover();
         if (generation === this.generation && this.tabs.has(added)) await this.attach(added, generation);
       }).catch(() => undefined);
@@ -336,7 +471,7 @@ export class DocumentObserverCoordinator {
     this.dropTotals = { expired: 0, rejected: 0 }; this.dropDocuments.clear();
     this.invalidate();
     await this.operations.drain();
-    this.session = null; this.touched.clear(); this.closed = false;
+    this.session = null; this.own = null; this.touched.clear(); this.closed = false;
   }
 
   invalidate() {
@@ -356,6 +491,7 @@ export class DocumentObserverCoordinator {
       if (generation !== this.generation) return;
       await Promise.all([...this.tabs.keys()].map((id) => this.attach(id, generation)));
       if (generation !== this.generation) return;
+      await this.renewPin(await this.load(), generation).catch(() => undefined);
       this.changed();
     });
   }
@@ -445,6 +581,6 @@ export class DocumentObserverCoordinator {
     const attached = tabs.some(tab => !tab.frozen && !tab.discarded
       && tab.status?.active === true && tab.status.mode === this.mode);
     return { tabs, drops: { ...this.dropTotals }, drop_sources: Object.fromEntries(this.dropDocuments), attached,
-      closed: this.closed && !tabs.length && !!this.mode };
+      own: this.own !== null && this.tabs.has(this.own.id), closed: this.closed && !tabs.length && !!this.mode };
   }
 }

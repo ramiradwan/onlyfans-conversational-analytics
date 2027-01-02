@@ -210,6 +210,43 @@ test('consent decisions stay on one page and use three distinct gestures', async
   expect((await decisions()).includes('permission')).toBe(false);
 });
 
+test('a recorded choice never moves the next choice or the button', async ({ page }) => {
+  await renderSurfaceState(page, SURFACE_STATES.software_activation);
+  await page.locator('#start-preview').click();
+  const places = () => page.locator('#terms-accepted, #risk-acknowledged, #enable-preview')
+    .evaluateAll(controls => controls.map(control => control.getBoundingClientRect().top + window.scrollY));
+  await expect(page.locator('#enable-preview')).toBeVisible();
+  const before = await places();
+  expect(before).toHaveLength(3);
+  for (const [box, line] of [['#terms-accepted', '#terms-recorded'], ['#risk-acknowledged', '#risk-recorded']]) {
+    await expect(page.locator(line)).toBeEmpty();
+    await page.locator(box).check();
+    await expect(page.locator(line)).toHaveText('Recorded');
+    expect(await places()).toEqual(before);
+  }
+  const textStarts = () => page.locator('#pre-mode > .check-row > span, #pre-mode > .choice-recorded').evaluateAll(lines => lines.map(line => {
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    return range.getClientRects()[0].left;
+  }));
+  const gaps = () => page.locator('#pre-mode > *').evaluateAll(rows => {
+    const lines = rows.map(row => {
+      const range = document.createRange();
+      range.selectNodeContents(row.querySelector('span') ?? row);
+      return range.getBoundingClientRect();
+    });
+    return lines.slice(1).map((line, index) => line.top - lines[index].bottom);
+  });
+  for (const colorScheme of ['light', 'dark']) for (const width of [1280, 320]) {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height: 800 });
+    const starts = await textStarts();
+    expect(starts).toEqual(Array(4).fill(starts[0]));
+    const [own, next] = await gaps();
+    expect(own, 'Recorded belongs to the box above it').toBeLessThan(next / 2);
+  }
+});
+
 const reviewSnapshot = (page) => page.evaluate(async () => {
   const { result: { record: workspace, generation } } = await chrome.runtime.sendMessage({ type: 'ofca.workspace.v1', action: 'snapshot' });
   const { result: { status, legal } } = await chrome.runtime.sendMessage({ type: 'ofca.ui.snapshot' });
@@ -709,15 +746,101 @@ test('only a confirmed closed Full tab offers to reopen it', async ({ page }) =>
 
 test('a press brings the sleeping tab forward', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.full_tab_sleeping);
-  await page.evaluate(() => {
-    chrome.tabs.query = async () => [{ id: 5, active: false }];
-    chrome.tabs.update = async (id, update) => { window.__surfaceFixture.calls.push({ type: 'activate-tab', id, ...update }); };
-  });
   await expect(page.locator('#desktop-entry-title')).toHaveText('Updates paused');
   await expect(page.locator('#desktop-entry-body')).toHaveText('Your browser paused the OnlyFans tab. Open it to continue.');
-  expect((await calls(page)).some(({ type }) => ['activate-tab', 'tab'].includes(type))).toBe(false);
-  await page.getByRole('button', { name: 'Open OnlyFans', exact: true }).click();
-  expect((await calls(page)).filter(({ type }) => ['activate-tab', 'tab'].includes(type))).toEqual([{type:'activate-tab',id:5,active:true}]);
+  expect(await reviewActions(page)).toEqual([]);
+  await page.getByRole('button', { name: 'Open the OnlyFans tab', exact: true }).click();
+  await expect.poll(() => reviewActions(page)).toEqual([{ type: 'ofca.ui.reopen-background-tab' }]);
+});
+
+const observing = (account, closed = false) => ({ observer: { attachment: 'ready', closed, account } });
+const withoutAccount = { ...SURFACE_STATES.desktop_app_unavailable, phase: 'identity', ...observing('missing') };
+const accountWords = [
+  ['waiting', 'Opening OnlyFans…', '', null],
+  ['missing', 'The app doesn’t see your OnlyFans account', 'Check that you’re signed in to OnlyFans.', 'Open the OnlyFans tab'],
+  ['silent', 'The extension can’t read the OnlyFans tab', '', 'Open the OnlyFans tab'],
+  ['waiting', 'Opening OnlyFans…', '', null],
+  ['unread', 'The extension can’t read your open OnlyFans tab', '', 'Open a new OnlyFans tab'],
+];
+
+for (const width of [1100, 390, 320]) test(`the first setup names what is missing until the account is known, ${width}`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  await renderSurfaceState(page, { ...SURFACE_STATES.browser_access_ready, phase: 'identity', ...observing('waiting') });
+  const button = page.locator('#journey-primary');
+  const places = () => page.locator('main, #journey-card, #journey-icon, #journey-title, #journey-body, #journey-card .journey-actions, footer')
+    .evaluateAll(nodes => nodes.filter(node => node.getClientRects().length).map(node => node.getBoundingClientRect())
+      .map(({ left, top, width: across, height }) => [left, top + window.scrollY, across, height]));
+  await expect(page.locator('#journey-title')).toHaveText('Opening OnlyFans…');
+  const start = await places();
+  for (const [account, title, body, label] of accountWords) {
+    await page.evaluate(value => window.__surfaceFixture.change(value), observing(account));
+    await expect(page.locator('#journey-title')).toHaveText(title);
+    await expect(page.locator('#journey-body')).toHaveText(body);
+    await expect(page.locator('main')).toHaveAttribute('data-requirement', 'creator-account');
+    await expect(page.locator('#journey-card button:visible')).toHaveCount(label ? 1 : 0);
+    expect.soft(await places(), account).toEqual(start);
+    if (!label) continue;
+    await expect(button).toHaveText(label);
+    await button.click();
+  }
+  await expect.poll(() => reviewActions(page)).toEqual(Array(3).fill({ type: 'ofca.ui.reopen-background-tab' }));
+  await page.evaluate(value => window.__surfaceFixture.change(value), observing('known'));
+  await expect(page.locator('#journey-title')).toHaveText('Browser access is ready');
+  await expect(page.locator('#journey-body')).toHaveText('Continue in the desktop app.');
+  await expect(page.locator('main')).toHaveAttribute('data-requirement', 'browser-access-ready');
+  await expect(button).toHaveText('Open desktop app');
+  expect.soft(await places(), 'known').toEqual(start);
+});
+
+for (const [name, state, next] of [
+  ['while the app connects', { ...withoutAccount, transport: 'disconnected', reachable: true }, { transport: 'connecting', ...observing('known') }],
+  ['while the app is closed', { ...withoutAccount, transport: 'disconnected' }, observing('known')],
+  ['before the app is connected', { ...SURFACE_STATES.desktop_app_needed, phase: 'identity', ...observing('missing') }, observing('known')],
+]) for (const width of [1100, 390, 320]) test(`opening OnlyFans moves nothing on the page, ${name}, ${width}`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  await renderSurfaceState(page, state);
+  const button = page.locator('#open-desktop');
+  const places = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll('main, #desktop-entry, #desktop-entry-icon, #desktop-entry-title, #desktop-entry .journey-actions, #desktop-entry .journey-actions > *, #full-status, #full-status > *, footer')]
+    .filter(node => node.getClientRects().length).map((node, index) => {
+      const { left, top, width, height } = node.getBoundingClientRect();
+      // A shorter heading leaves its own row empty. The row itself is the card's.
+      return [node.id || node.className || index, node.id === 'desktop-entry-title' ? [left, top] : [left, top, width, height]];
+    })));
+  await expect(page.locator('#desktop-entry-title')).toHaveText('The app doesn’t see your OnlyFans account');
+  await expect(page.locator('#desktop-entry-body')).toHaveText('Check that you’re signed in to OnlyFans.');
+  await expect(button).toHaveText('Open the OnlyFans tab');
+  await button.click();
+  await expect.poll(() => reviewActions(page)).toEqual([{ type: 'ofca.ui.reopen-background-tab' }]);
+  const start = await places();
+  for (const [change, title, label] of [
+    ...accountWords.map(([account, words, , press]) => [observing(account), words, press]),
+    [next, null, undefined],
+  ]) {
+    await page.evaluate(value => window.__surfaceFixture.change(value), change);
+    if (title) await expect(page.locator('#desktop-entry-title')).toHaveText(title);
+    else await expect(page.locator('#desktop-entry-title')).not.toHaveText('Opening OnlyFans…');
+    if (label === null) {
+      await expect(page.locator('#desktop-entry-body')).toBeEmpty();
+      await expect(page.locator('#desktop-entry .journey-actions button:visible')).toHaveCount(0);
+      await expect(page.locator('#desktop-setup-code')).toBeHidden();
+      await expect(page.locator('#desktop-icon-mark')).toHaveAttribute('data-icon', 'pending');
+    } else if (label) await expect(button).toHaveText(label);
+    expect.soft(await places(), `${title}`).toEqual(start);
+  }
+});
+
+test('a connected browser without an account has one button that opens OnlyFans', async ({ page }) => {
+  await renderSurfaceState(page, withoutAccount);
+  const open = page.locator('#open-desktop');
+  await expect(open).toHaveText('Open the OnlyFans tab');
+  await open.click();
+  await expect.poll(() => reviewActions(page)).toEqual([{ type: 'ofca.ui.reopen-background-tab' }]);
+  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', closed: true, account: 'missing' } }));
+  await expect(page.locator('#full-status-body')).toBeVisible();
+  await expect(page.locator('#reopen-full-tab')).toBeHidden();
+  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', closed: true, account: 'known' } }));
+  await expect(open).toHaveText('Open desktop app');
+  await expect(page.locator('#reopen-full-tab')).toBeVisible();
 });
 
 test('the workspace keeps its Full summary, primary action and disclosure', async ({ page }) => {
@@ -744,7 +867,7 @@ test('unknown extension connection does not ask for another creator sign-in', as
   await expect(page.locator('#desktop-entry-title')).toHaveText('Can’t check the connection right now.');
   await expect(page.locator('#desktop-status')).toBeEmpty();
   await expect(page.locator('#desktop-entry')).toBeVisible();
-  await expect(page.locator('main')).not.toContainText('Sign in to your creator account');
+  await expect(page.locator('main')).not.toContainText('The app doesn’t see your OnlyFans account');
   await page.locator('#open-connection').click();
   expect(await reviewActions(page)).toEqual([{ type: 'ofca.ui.open-surface', surface: 'options', section: 'connection' }]);
 });
@@ -970,6 +1093,23 @@ test('the compact setup window for the desktop app shows only its task', async (
   await expect(page.getByRole('button', { name: 'Compare connection codes' })).toBeHidden();
 });
 
+test('the first setup shows a pause with its button, and is ready again only with an account', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.browser_access_ready, mode: 'paused', resume: 'full', ...observing('silent') });
+  const title = page.locator('#journey-title'), button = page.locator('#journey-primary');
+  for (const account of ['silent', 'known']) {
+    await page.evaluate(value => window.__surfaceFixture.change(value), observing(account));
+    await expect(title).toHaveText('Full analytics is paused');
+    await expect(page.locator('main')).toHaveAttribute('data-requirement', 'paused');
+    await expect(page.locator('#journey-card button:visible')).toHaveText(['Resume']);
+  }
+  await page.evaluate(value => window.__surfaceFixture.change(value), observing('silent'));
+  await button.click();
+  await expect(title).toHaveText('The extension can’t read the OnlyFans tab');
+  await expect(button).toHaveText('Open the OnlyFans tab');
+  await page.evaluate(value => window.__surfaceFixture.change(value), observing('known'));
+  await expect(title).toHaveText('Browser access is ready');
+});
+
 test('Full controls return only after offline ownership is confirmed', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.desktop_controlled_paused);
   await expect(page.locator('#desktop-entry')).toBeVisible();
@@ -1128,8 +1268,8 @@ for (const width of [320, 1280]) {
     const status = page.locator('#brain-status');
     await expect(button).toBeVisible();
     await expect(status).toHaveText('Some messages may be missing from the desktop app.');
-    const bounds = await button.boundingBox();
-    expect((await status.boundingBox()).y).toBeGreaterThanOrEqual(bounds.y + bounds.height);
+    const [text, press] = await Promise.all([status.boundingBox(), button.boundingBox()]);
+    expect(text.x + text.width <= press.x || press.y + press.height <= text.y, 'the notice and the button never overlap').toBe(true);
   });
 }
 
@@ -1642,9 +1782,9 @@ for (const granted of [true, false]) {
 }
 
 test('settings explains a saved connection waiting for the account after a restart', async ({ page }) => {
-  await renderSurfaceState(page, { ...SURFACE_STATES.connection, phase: 'identity', reachable: false, transport: 'disconnected' });
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection, phase: 'identity', reachable: false, transport: 'disconnected', ...observing('missing') });
   await expect(page.locator('#mode-label')).toHaveText('Not connected');
-  await expect(page.locator('#brain-status')).toHaveText('Open OnlyFans in this browser and keep the desktop app running.');
+  await expect(page.locator('#brain-status')).toHaveText('The app doesn’t see your OnlyFans account.');
   await page.evaluate(() => {
     window.__surfaceFixture.change({ phase: 'full', reachable: true, transport: 'authenticated' });
     window.dispatchEvent(new Event('focus'));
@@ -1652,6 +1792,47 @@ test('settings explains a saved connection waiting for the account after a resta
   await expect(page.locator('#delivery-status')).toHaveText('Connected');
   await expect(page.locator('#mode-label')).toHaveText('Full analytics');
   await expect(page.locator('#brain-status')).toBeEmpty();
+});
+
+for (const width of [1100, 577, 576, 520, 513, 390, 320]) test(`settings opens OnlyFans from the row that names what is missing, ${width}`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection, phase: 'identity', reachable: false, transport: 'disconnected', ...observing('missing') });
+  const button = page.locator('#open-dashboard');
+  const places = () => page.locator('.options-frame, .options-frame h2, .options-frame h3, .settings-row, footer').evaluateAll(nodes => nodes
+    .map(node => node.getBoundingClientRect()).map(({ left, top, width: across, height }) => [left, top + window.scrollY, across, height]));
+  const start = await places();
+  // Beside the button the sentence stays centred. Below the button its last line stays.
+  const line = () => page.locator('#brain-status').evaluate(node => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const { top, bottom } = range.getBoundingClientRect();
+    return (window.innerWidth > 576 ? (top + bottom) / 2 : bottom) + window.scrollY;
+  });
+  const startLine = await line();
+  const online = { phase: 'full', reachable: true, transport: 'authenticated', delivery: {} };
+  const pending_expires_at = Date.now() + 3_600_000;
+  for (const [change, sentence, label] of [
+    ...accountWords.map(([account, title, , press]) => [observing(account), press ? `${title}.` : title, press]),
+    [observing('known'), 'Open the desktop app on this computer.', null],
+    [{ pairing: 'desktop_update_needed' }, 'Update the desktop app on this computer.', null],
+    [{ pairing: 'paired', delivery: { pending_expires_at } }, /^Open the desktop app before .+ to finish syncing\.$/, null],
+    [{ delivery: { pending_expires_at, missing_message_count: 2 } }, /to finish syncing\. Some messages may be missing from the desktop app\.$/, null],
+    [online, '', 'Open desktop app'],
+    [{ delivery: { missing_message_count: 2 } }, 'Some messages may be missing from the desktop app.', 'Open desktop app'],
+  ]) {
+    await page.evaluate(value => window.__surfaceFixture.change(value), change);
+    await expect(page.locator('#brain-status')).toHaveText(sentence);
+    await expect(button).toBeVisible({ visible: label !== null });
+    expect.soft(await places(), String(sentence)).toEqual(start);
+    if (sentence) expect.soft(await line(), String(sentence)).toBeCloseTo(startLine, 0);
+    if (label === null) continue;
+    await expect(button).toHaveText(label);
+    if (!sentence) continue;
+    const [text, press] = await Promise.all([page.locator('#brain-status').boundingBox(), button.boundingBox()]);
+    expect(text.x + text.width <= press.x || press.y + press.height <= text.y).toBe(true);
+    if (label !== 'Open desktop app') await button.click();
+  }
+  await expect.poll(() => reviewActions(page)).toEqual(Array(3).fill({ type: 'ofca.ui.reopen-background-tab' }));
 });
 
 test('settings reports a live desktop control connection while Full is paused', async ({ page }) => {

@@ -48,7 +48,7 @@ try {
     chrome.runtime.onMessage.addListener((message, _sender, reply) => {
       if (message.type === 'ofca.ui.snapshot') reply({ ok: true, result: { status: {
         onlyfans_permission: true, local_service_permission: true, capture_control_owner: 'offline',
-        consent: { mode: 'full' }, phase: 'identity', preview: { message_observations: 0, chat_observations: 0, inbound_observations: 0, outbound_observations: 0 },
+        consent: { mode: 'full' }, phase: 'identity', observer: { attachment: 'ready', closed: false, account: 'known' }, preview: { message_observations: 0, chat_observations: 0, inbound_observations: 0, outbound_observations: 0 },
         brain_reachable: false, delivery: { transport_state: 'disconnected', runtime_ready: false, pending_entries: 0 },
       }, legal: {
         configured: true, consent_mode: 'full', flow: { terms_event_id: 'synthetic', risk_event_id: 'synthetic', stage: 'complete' },

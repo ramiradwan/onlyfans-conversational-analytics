@@ -31,9 +31,22 @@ export const desktopSetup = {
   outdated: { title: 'Update the desktop app', body: 'Install the update, then choose “Connect extension” in the app.' },
 } as const;
 
-export function reconnectAdvice(status: ConsentStatus | null, pairing: PairingView) {
-  return status?.phase === 'identity' && pairing.state === 'paired'
-    ? 'Open OnlyFans in this browser and keep the desktop app running.' : null;
+/** Shown while no open page names the account. Only our own loading tab leaves nothing to do. */
+export const accountSetup = {
+  waiting: { title: 'Opening OnlyFans…', body: '', label: null },
+  silent: { title: 'The extension can’t read the OnlyFans tab', body: '', label: 'Open the OnlyFans tab' },
+  unread: { title: 'The extension can’t read your open OnlyFans tab', body: '', label: 'Open a new OnlyFans tab' },
+  missing: { title: 'The app doesn’t see your OnlyFans account', body: 'Check that you’re signed in to OnlyFans.',
+    label: 'Open the OnlyFans tab' },
+} as const;
+
+export function missingAccount(status: ConsentStatus | null, anyPhase = false) {
+  const account = status && (anyPhase || status.phase === 'identity') ? status.observer.account : 'known';
+  return account === 'known' ? null : accountSetup[account];
+}
+
+export function asksForAccount(journey: { title: string } | null) {
+  return Object.values(accountSetup).some(({ title }) => title === journey?.title);
 }
 
 export const CUSTOMER_STATES = Object.freeze({
@@ -55,6 +68,20 @@ export const CUSTOMER_STATES = Object.freeze({
   FULL_READY: 'full_ready',
   FULL_UNAVAILABLE: 'full_unavailable',
 });
+
+export function accountJourney(status: ConsentStatus | null, anyPhase?: boolean) {
+  const account = missingAccount(status, anyPhase);
+  return account && Object.freeze({
+    id: CUSTOMER_STATES.SETUP_INCOMPLETE,
+    tone: account.label ? 'warning' : 'progress',
+    title: account.title,
+    body: account.body,
+    primaryAction: account.label && 'open_creator_account',
+    primaryLabel: account.label,
+    secondaryAction: null,
+    secondaryLabel: null,
+  });
+}
 
 export function deriveCustomerJourney({
   status,
@@ -165,13 +192,17 @@ export function deriveCustomerJourney({
     });
   }
 
+  // The app can only connect for a known account.
+  const account = pairing.state === 'unavailable' ? null : accountJourney(status);
+  if (account) return account;
+
   if (pairing.state === 'paired' && !desktopRuntimeReachable) {
     const trying = ['authenticating', 'connecting'].includes(status?.delivery?.transport_state) || connectionRecovery === 'retrying';
     return Object.freeze({
       id: CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE,
       tone: trying ? 'progress' : 'warning',
       title: trying ? desktopSetup.waiting.title : desktopSetup.unconfirmed.title,
-      body: trying ? '' : reconnectAdvice(status, pairing) ?? desktopSetup.unconfirmed.body,
+      body: trying ? '' : desktopSetup.unconfirmed.body,
       primaryAction: trying ? null : 'open_desktop',
       primaryLabel: trying ? null : 'Open desktop app',
       secondaryAction: null,
@@ -230,19 +261,6 @@ export function deriveCustomerJourney({
       primaryLabel: 'Open desktop app settings',
       secondaryAction: 'pair',
       secondaryLabel: 'Connect extension',
-    });
-  }
-
-  if (pairing?.state === 'setup_incomplete') {
-    return Object.freeze({
-      id: CUSTOMER_STATES.SETUP_INCOMPLETE,
-      tone: 'warning',
-      title: 'Sign in to your creator account',
-      body: 'Use the creator account you want to connect.',
-      primaryAction: 'open_creator_account',
-      primaryLabel: 'Open OnlyFans',
-      secondaryAction: 'open_dashboard',
-      secondaryLabel: 'Open desktop app',
     });
   }
 
@@ -322,7 +340,7 @@ export function deriveCustomerJourney({
       title: setup ? 'Updates paused' : 'Open the creator site to continue',
       body: 'Your browser paused the OnlyFans tab. Open it to continue.',
       primaryAction: 'open_creator_account',
-      primaryLabel: 'Open OnlyFans',
+      primaryLabel: 'Open the OnlyFans tab',
       secondaryAction: null,
       secondaryLabel: null,
     });

@@ -583,15 +583,128 @@ const parameterRequest = { schema: 'signing-parameter-request/v1', engine: 'only
   parameter_schema: 'local-packaged-signing-rule/v1', source_revision: 'frontend-A',
   catalog_sequence: 0, keyset_sequence: 0, object_sha256: null };
 
+/** The connection next to the tabs that say who is signed in. */
+function withTabs(options = {}) {
+  let nav;
+  const h = harness({ enforcePairing: true, detectedAccountId: () => nav.identity.currentAccountId(), ...options });
+  nav = identityNavigation(h.chrome);
+  h.chrome.storage.local.values = nav.local;
+  h.chrome.storage.session.values = nav.session;
+  nav.identity.onAnswer(account => h.client.keepFor(account));
+  const tab = (id, kind = {}) => ({ ...nav.sender, tab: { id, ...kind }, documentId: `document-${id}` });
+  return { h, nav, tab, end() { h.client.invalidate(); nav.identity.unregister(); } };
+}
+const OTHER_ACCOUNT = 'synthetic-other';
+
+test('the connection outlasts other pages of its account and ends with a sign-out or another account', async () => {
+  for (const ending of [null, OTHER_ACCOUNT]) {
+    const { h, nav, tab, end } = withTabs();
+    await nav.confirm(ACCOUNT, tab(1));
+    await h.client.adapter.loadBrainBinding();
+    await nav.confirm(ACCOUNT, tab(2));
+    await nav.confirm(ACCOUNT, { ...tab(1), documentId: 'next-document' });
+    await nav.reset(tab(2));
+    nav.chromeApi.tabs.onRemoved.emit(2); await tick();
+    assert.equal(h.client.connected, true);
+    await nav.confirm(ending, tab(2));
+    assert.equal(h.client.connected, false);
+    end();
+  }
+});
+
+test('a connection or a pairing that is under way ends when a page names another account', async () => {
+  const gate = deferred();
+  const first = withTabs({ channelGate: gate });
+  await first.nav.confirm(ACCOUNT, first.tab(1));
+  let ended = 0;
+  first.h.client.adapter.loadBrainBinding().catch(() => { ended += 1; });
+  await until(() => first.h.stats.networks === 1);
+  await first.nav.confirm(OTHER_ACCOUNT, first.tab(2)); await tick();
+  assert.equal(ended, 1);
+  gate.resolve(); await tick();
+  assert.equal(first.h.client.connected, false);
+  first.end();
+
+  const second = withTabs();
+  second.h.unpair();
+  await second.nav.confirm(ACCOUNT, second.tab(1));
+  second.h.client.pair().catch(() => { ended += 1; });
+  await until(async () => (await second.h.client.status()).state === 'compare');
+  await second.nav.confirm(ACCOUNT, second.tab(2));
+  assert.equal((await second.h.client.status()).state, 'compare');
+  await second.nav.confirm(OTHER_ACCOUNT, second.tab(2)); await tick();
+  assert.equal(ended, 2);
+  second.end();
+});
+
+test('a sign-out ends the connection unless its account was asked for later in the same windows', async () => {
+  const at = Date.now() - 1000, other = { incognito: true };
+  for (const [named, signedOut, kind, kept] of [
+    [at, at - 1, {}, true],
+    [at, at, {}, true],
+    [at, at + 1, {}, false],
+    [at, undefined, {}, false],
+    [undefined, at - 1, {}, false],
+    [Date.now() + 60_000, at, {}, false],
+    [at, at - 1, other, false],
+  ]) {
+    const { h, nav, tab, end } = withTabs();
+    await nav.confirm(ACCOUNT, tab(1), { answered_at: named });
+    await h.client.adapter.loadBrainBinding();
+    await nav.confirm(null, tab(2, kind), { answered_at: signedOut });
+    assert.equal(h.client.connected, kept, `named ${named}, signed out ${signedOut}`);
+    end();
+  }
+});
+
+test('the connection ends with the account when a page reports an earlier sign-out', async () => {
+  for (const prior of [undefined, OTHER_ACCOUNT]) {
+    const { h, nav, tab, end } = withTabs(), at = Date.now() - 1000;
+    await nav.confirm(ACCOUNT, tab(1), { answered_at: at });
+    await h.client.adapter.loadBrainBinding();
+    if (prior === undefined) { nav.chromeApi.tabs.onRemoved.emit(1); await tick(); }
+    assert.equal(h.client.connected, true);
+    // The page heard this before it was shown.
+    await nav.confirm(null, tab(2), { answered_at: at - 100, prior_account_id: prior });
+    assert.equal(await nav.identity.currentAccountId(), null);
+    assert.equal(h.client.connected, false);
+    end();
+  }
+});
+
+test('the connection stays while the account does, whatever order old answers come in', async () => {
+  for (const restart of [false, true]) {
+    let site = withTabs();
+    const at = Date.now() - 1000;
+    await site.nav.confirm(ACCOUNT, site.tab(1), { answered_at: at });
+    await site.nav.confirm(ACCOUNT, site.tab(2), { answered_at: at - 150 });
+    if (restart) {
+      const { session } = site.nav;
+      site.end(); site = withTabs();
+      Object.assign(site.nav.session, session);
+    }
+    await site.h.client.adapter.loadBrainBinding();
+    await site.nav.confirm(null, site.tab(3), { answered_at: at - 100 });
+    assert.equal(await site.nav.identity.currentAccountId(), ACCOUNT);
+    assert.equal(site.h.client.connected, true);
+    site.end();
+  }
+});
+
+test('an answer that is not from a page of the site never ends the connection', async () => {
+  const { h, nav, tab, end } = withTabs();
+  await nav.confirm(ACCOUNT, tab(1));
+  await h.client.adapter.loadBrainBinding();
+  await nav.confirm(OTHER_ACCOUNT, { ...tab(2), url: 'https://example.test/' });
+  await nav.confirm(OTHER_ACCOUNT, tab(2), { extra: true });
+  assert.equal(h.client.connected, true);
+  end();
+});
+
 for (const order of ['hook-first', 'url-first']) {
   test(`same-document navigation preserves pairing admission, continuation and runtime subscription (${order})`, async () => {
-    let nav;
-    const h = harness({ enforcePairing: true, detectedAccountId: () => nav.identity.currentAccountId() });
-    nav = identityNavigation(h.chrome);
-    h.chrome.storage.local.values = nav.local;
-    h.chrome.storage.session.values = nav.session;
+    const { h, nav } = withTabs();
     await nav.confirm(ACCOUNT);
-    nav.identity.onAuthorityInvalidated(() => h.client.invalidate());
     nav.refresh = () => nav.confirm(ACCOUNT);
     const navigate = async () => {
       if (order === 'hook-first') await nav.confirm(ACCOUNT);

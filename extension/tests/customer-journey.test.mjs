@@ -3,14 +3,18 @@ import test from 'node:test';
 
 import {
   CUSTOMER_STATES,
+  accountSetup,
   deriveCustomerJourney,
+  desktopSetup,
+  missingAccount,
 } from '../runtime/customer-journey.mts';
 
-function status({ mode = 'full', phase = 'identity', transport = 'disconnected', sleeping = false } = {}) {
+function status({ mode = 'full', phase = 'identity', transport = 'disconnected', sleeping = false, account = 'known' } = {}) {
   return {
     consent: { mode },
     phase,
     delivery: { transport_state: transport, browser_tab_sleeping: sleeping },
+    observer: { account },
   };
 }
 
@@ -115,20 +119,15 @@ test('an older desktop app offers the download first and opening the app second'
 });
 
 test('returning paired user gets an unconfirmed connection without assuming the app stopped', () => {
-  const result = deriveCustomerJourney({
-    status: status(),
-    pairing: pairing('paired'),
-    desktopRuntimeReachable: false,
-  });
-  assert.equal(result.id, CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE);
-  assert.equal(result.primaryAction, 'open_desktop');
-  assert.equal(result.title, 'Connection not confirmed');
-  assert.doesNotMatch(result.title + result.body, /app.*(closed|stopped|unavailable)/i);
-  assert.equal(result.body, 'Open OnlyFans in this browser and keep the desktop app running.');
-  const known = deriveCustomerJourney({
-    status: status({ phase: 'full' }), pairing: pairing('paired'), desktopRuntimeReachable: false,
-  });
-  assert.equal(known.body, 'Open the desktop app to finish connecting.');
+  for (const ready of [status(), status({ phase: 'full', account: 'missing' })]) {
+    const result = deriveCustomerJourney({ status: ready, pairing: pairing('paired'), desktopRuntimeReachable: false });
+    assert.equal(result.id, CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE);
+    assert.equal(result.title, 'Connection not confirmed');
+    assert.doesNotMatch(result.title + result.body, /app.*(closed|stopped|unavailable)/i);
+    assert.equal(result.body, 'Open the desktop app to finish connecting.');
+    assert.equal(result.primaryAction, 'open_desktop');
+    assert.equal(result.primaryLabel, 'Open desktop app');
+  }
 });
 
 test('a confirmed active connection attempt differs from an unconfirmed result', () => {
@@ -137,7 +136,7 @@ test('a confirmed active connection attempt differs from an unconfirmed result',
   assert.equal(pending.title, 'Connecting to the desktop app');
   assert.equal(pending.tone, 'progress');
   assert.equal(pending.primaryAction, null);
-  const unknown = deriveCustomerJourney({ ...input, status: status(), connectionRecovery: 'exhausted' });
+  const unknown = deriveCustomerJourney({ ...input, status: status({ account: 'known' }), connectionRecovery: 'exhausted' });
   assert.equal(unknown.title, 'Connection not confirmed');
   assert.equal(unknown.tone, 'warning');
   assert.notEqual(unknown.title, 'Connecting to the desktop app');
@@ -188,12 +187,42 @@ test('revoked analytics require a new mode choice, not permission reactivation',
 
 test('running desktop app with no usable creator context explains setup is incomplete', () => {
   const result = deriveCustomerJourney({
-    status: status(),
+    status: status({ account: 'missing' }),
     pairing: pairing('setup_incomplete'),
     desktopRuntimeReachable: true,
   });
   assert.equal(result.id, CUSTOMER_STATES.SETUP_INCOMPLETE);
-  assert.equal(result.primaryLabel, 'Open OnlyFans');
+  assert.equal(result.title, 'The app doesn’t see your OnlyFans account');
+  assert.equal(result.primaryLabel, 'Open the OnlyFans tab');
+  assert.equal(result.secondaryAction, null);
+});
+
+test('every state without an account has its own words, on the page and in settings', () => {
+  const words = {
+    waiting: ['Opening OnlyFans…', '', null],
+    silent: ['The extension can’t read the OnlyFans tab', '', 'Open the OnlyFans tab'],
+    unread: ['The extension can’t read your open OnlyFans tab', '', 'Open a new OnlyFans tab'],
+    missing: ['The app doesn’t see your OnlyFans account', 'Check that you’re signed in to OnlyFans.', 'Open the OnlyFans tab'],
+  };
+  const titles = Object.values(accountSetup).map(({ title }) => title);
+  assert.deepEqual(Object.keys(accountSetup).sort(), Object.keys(words).sort());
+  for (const account of ['known', ...Object.keys(words)]) {
+    assert.equal(missingAccount(status({ account })), accountSetup[account] ?? null);
+    assert.equal(missingAccount(status({ account, phase: 'full' })), null);
+    for (const state of ['unpaired', 'setup_incomplete', 'desktop_not_ready', 'paired']) for (const desktopRuntimeReachable of [false, true]) {
+      const shown = deriveCustomerJourney({ status: status({ account }), pairing: pairing(state), desktopRuntimeReachable }, { setup: true });
+      if (account === 'known') { assert.ok(!titles.includes(shown.title), state); continue; }
+      assert.deepEqual([shown.title, shown.body, shown.primaryLabel], words[account], state);
+      assert.equal(shown.primaryAction, words[account][2] && 'open_creator_account');
+      assert.equal(shown.tone, words[account][2] ? 'warning' : 'progress');
+      assert.equal(shown.secondaryAction, null);
+    }
+    // These describe a step that is under way, or an extension that doesn't answer.
+    for (const state of ['pairing', 'compare', 'pairing_failed', 'unavailable']) {
+      const shown = deriveCustomerJourney({ status: status({ account }), pairing: pairing(state), desktopRuntimeReachable: false }, { setup: true });
+      assert.ok(!titles.includes(shown.title), state);
+    }
+  }
 });
 
 test('running desktop app advances an unpaired user to pairing', () => {
@@ -339,7 +368,7 @@ test('sleeping OnlyFans tab has a direct recovery action after activation', () =
   assert.equal(result.id, CUSTOMER_STATES.FULL_UNAVAILABLE);
   assert.equal(result.title, 'Open the creator site to continue');
   assert.equal(result.primaryAction, 'open_creator_account');
-  assert.equal(result.primaryLabel, 'Open OnlyFans');
+  assert.equal(result.primaryLabel, 'Open the OnlyFans tab');
   assert.equal(result.body, 'Your browser paused the OnlyFans tab. Open it to continue.');
   assert.doesNotMatch(result.body, /resume automatically|ready/i);
 });
@@ -385,7 +414,7 @@ test('D1 setup shows Full analytics is on with admission alone', () => {
     status: status({ phase: 'full', transport: 'authenticated', sleeping: true }) }, setup);
   assert.equal(sleeping.title, 'Updates paused');
   assert.equal(sleeping.body, 'Your browser paused the OnlyFans tab. Open it to continue.');
-  assert.equal(sleeping.primaryLabel, 'Open OnlyFans');
+  assert.equal(sleeping.primaryLabel, 'Open the OnlyFans tab');
   assert.equal(sleeping.primaryAction, 'open_creator_account');
 });
 

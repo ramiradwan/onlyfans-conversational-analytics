@@ -99,7 +99,7 @@ export function createCompanionClient({
   let installationPromise: Promise<string> | null = null;
   let connecting: Promise<Connection> | null = null, connectingAccount: string | null = null;
   let connectionAbort: AbortController | null = null, active: Connection | null = null;
-  let generation = 0, pairingAbort: AbortController | null = null;
+  let generation = 0, pairingAbort: AbortController | null = null, pairingAccount: string | null = null;
   let state: PairingState = { state: 'unpaired', comparison_code: null };
   const recovery = createConnectionRecovery({ storage: chromeApi.storage.local, now, random });
   const timers = scheduler ?? globalThis;
@@ -170,6 +170,11 @@ export function createCompanionClient({
     if (active && active.stableTimer !== null) timers.clearTimeout(active.stableTimer);
     active?.channel.close(); active = null;
     connecting = null;
+  }
+  // The site has answered. A connection, or an attempt at one, stays only for the account that is signed in.
+  function keepFor(accountId: string | null) {
+    const own = [active?.accountId, connecting && connectingAccount, pairingAccount];
+    if (accountId === null || own.some(account => account && account !== accountId)) invalidate();
   }
   async function admission(expected?: string): Promise<Admission> {
     if (!allowsFull()) return { blocked: 'consent' };
@@ -522,7 +527,7 @@ export function createCompanionClient({
     };
     announce({ state: 'pairing', comparison_code: null });
     try {
-      const account = await wait(permitted());
+      const account = pairingAccount = await wait(permitted());
       const pairingStore = await wait(store());
       const snow = await wait(loadSnow());
       await check(account);
@@ -560,7 +565,7 @@ export function createCompanionClient({
       clearTimeout(timer);
       wire?.close();
       if (!committed && pending) await (await store()).cancel();
-      if (pairingAbort === controller) pairingAbort = null;
+      if (pairingAbort === controller) pairingAbort = pairingAccount = null;
     }
   }
   async function forget(expectedToken?: string | null) {
@@ -685,7 +690,7 @@ export function createCompanionClient({
       await forget();
     },
   });
-  return Object.freeze({ adapter, configAdapter, webSocketFactory, invalidate, pair, forget, hasSavedPairing, status, analysisReadiness, registerPopup,
+  return Object.freeze({ adapter, configAdapter, webSocketFactory, invalidate, keepFor, pair, forget, hasSavedPairing, status, analysisReadiness, registerPopup,
     pairFor, savedPairing, cancelFor, owns, subscribe, notifySurfaces, reportSurface, ensureControl, readingConfirmed, controlReady, captureControlOwner,
     onRevoked(listener: () => Promise<unknown>) { revocationListener = listener; },
     get diagnosticEvents() { return diagnosticEvents.map((entry) => ({ ...entry })); },

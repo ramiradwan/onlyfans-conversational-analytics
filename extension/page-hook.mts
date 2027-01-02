@@ -68,7 +68,7 @@ const modes = ['identity', 'preview', 'full'] as const;
       || message.type !== PAGE_CONTROL_MESSAGE_TYPE || message.version !== PAGE_CONTROL_VERSION) return;
     switch (message.action) {
       case 'reset_identity': identity.reset(); break;
-      case 'withdraw_identity': identity.withdrawIdentity(); break;
+      case 'withdraw_identity': identity.awaitIdentity(); break;
       case 'stop': stop(); break;
       case 'status': postStatus(); break;
       case 'pause': identity.pause(); break;

@@ -128,7 +128,7 @@ function expectNoOptionalAccess(snapshot) {
 
 function expectEmptyProvisioningIdentitySession(snapshot) {
   expect(snapshot.session).toEqual({
-    onlyfans_tab_session: { ids: [], touched: [], startup: false },
+    onlyfans_tab_session: { ids: [], touched: [], startup: false, reopened: true },
     [DESKTOP_LINK_STORAGE_KEY]: 0,
     [PROVISIONING_IDENTITY_STORAGE_KEY]: {
       schema: PROVISIONING_IDENTITY_STORAGE_SCHEMA,

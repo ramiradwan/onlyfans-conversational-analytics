@@ -1,9 +1,10 @@
 import {
   UI_CLEAR_PREVIEW_MESSAGE_TYPE,
   DESKTOP_HANDOFF_WINDOW_KEY,
+  OBSERVER_REOPEN_TYPE,
 } from './contracts/browser.mts';
 import { createSurfaceClient, isFullFamilyStatus, NoticeError, openSurface, send, type SurfaceModel } from './ui/surface-client.mts';
-import { reconnectAdvice } from './runtime/customer-journey.mts';
+import { missingAccount } from './runtime/customer-journey.mts';
 import { desktopOwnsCapture, manualPairingAction, phaseLabel } from './ui/presentation.mts';
 import { element, main, dialog, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
 import { transition, restoreAccess, allowHistory } from './ui/actions.mts';
@@ -107,8 +108,8 @@ function render(model: SurfaceModel) {
   text('history-status', status ? historyNote : '');
   if (!status) return;
   main().dataset.ready = 'true';
-  const reconnect = reconnectAdvice(status, model.pairing);
-  text('mode-label', reconnect ? 'Not connected' : phaseLabel(status));
+  const account = missingAccount(status);
+  text('mode-label', status.phase === 'identity' && model.pairing.state === 'paired' ? 'Not connected' : phaseLabel(status));
   text('site-access', historyOnly ? 'Site access is off. Message history permission is still granted.'
     : status.onlyfans_permission ? 'Allowed' : 'Not allowed');
   const hasAccess = status.onlyfans_permission || status.history_permission;
@@ -118,11 +119,13 @@ function render(model: SurfaceModel) {
   show('restore-access', status.phase === 'permission_required');
   const desktopAvailable = model.desktopRuntimeReachable
     || (status.consent.mode === 'paused' && model.pairing.state === 'paired' && desktopOwnsCapture(model));
-  page.lock('open-dashboard', !desktopAvailable);
+  // While our tab loads there is nothing to press.
+  page.lock('open-dashboard', account ? !account.label : !desktopAvailable);
+  text('open-dashboard', account?.label ?? 'Open desktop app');
   page.lock('manage-desktop-data', !desktopAvailable);
-  const guidance = desktopAvailable ? '' : reconnect ?? (!isFullFamilyStatus(status) ? ''
-    : model.pairing.state === 'desktop_update_needed' ? 'Update the desktop app on this computer.' : 'Open the desktop app on this computer.');
-  text('brain-status', deliveryNotice(model) || guidance);
+  const guidance = desktopAvailable || !isFullFamilyStatus(status) ? ''
+    : model.pairing.state === 'desktop_update_needed' ? 'Update the desktop app on this computer.' : 'Open the desktop app on this computer.';
+  text('brain-status', account ? account.title + (account.label ? '.' : '') : deliveryNotice(model) || guidance);
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.
   const forgettable = model.pairing.state === 'paired' && model.connectionRecovery === 'idle' && status.capture_control_owner === 'offline';
@@ -188,7 +191,8 @@ page.bind('open-code-comparison', () => {
   if (canOpenCodeComparison(client.model)) return chrome.tabs.create({ url: chrome.runtime.getURL('setup.html') });
   return undefined;
 });
-page.bind('open-dashboard', () => chrome.tabs.create({ url: client.model.config.dashboard_url }));
+page.bind('open-dashboard', () => missingAccount(client.model.status)
+  ? send({ type: OBSERVER_REOPEN_TYPE }) : chrome.tabs.create({ url: client.model.config.dashboard_url }));
 page.bind('manage-desktop-data', () => chrome.tabs.create({ url: client.model.config.history_settings_url }));
 element('open-connection-details').addEventListener('click', () => dialog('connection-details-dialog').showModal());
 text('version-label', `Conversation Analytics · version ${chrome.runtime.getManifest().version}`);

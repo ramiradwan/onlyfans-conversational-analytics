@@ -142,12 +142,22 @@ depending on a loading completion event.
 
 Transient identity failures, a same-origin `/api2/` fetch or XHR 401, bfcache restore,
 prerender activation and cross-tab withdrawal leave capture unconfirmed until a
-fresh identity response. Non-identity 403 responses do not end a session. Explicit
+fresh identity response. After a restore or an activation the page reports only that
+it is waiting, and this doesn't withdraw the creator another tab has confirmed. Its
+content script asks for its state again when the browser shows a preloaded page.
+For each incognito flag the worker stores the latest time at which the site refused the
+session, by a signed-out answer or a 401. A creator counts only if a request sent after
+that time named it, whichever tab was refused and whether or not that tab is still open.
+Any other identity failure stays with its page and gives way to a creator that another tab
+with the same incognito flag names in a later request, unless its own page had named a
+different creator. Without both times it keeps blocking.
+Non-identity 403 responses do not end a session. Explicit
 identity authentication refusal and a confirmed creator switch still invalidate
-the companion. Conflicting confirmation or confirmed sign-out withdraws peer tabs
-with the same incognito flag and retires their socket authority. Persisted withdrawal
-fences reject an old-epoch refresh across worker restarts. Presentation-only account
-and profile accessors remain available for unconfirmed states and grant no authority.
+the companion. The worker decides this from the same stored times. Conflicting
+confirmation or confirmed sign-out withdraws peer tabs with the same incognito flag and
+retires their socket authority. Persisted withdrawal fences reject an old-epoch refresh
+across worker restarts. Presentation-only account and profile accessors remain available
+for unconfirmed states and grant no authority.
 
 The extension reserves each automatic attempt in `chrome.storage.local` before
 networking. If the socket reports an error before opening, the extension keeps

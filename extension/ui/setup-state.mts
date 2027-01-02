@@ -4,6 +4,7 @@ import type { SurfaceModel } from './surface-client.mts';
 import type { SetupWorkspace } from './setup-choice.mts';
 import { customerJourney, modeChoiceAvailable, needsAgreement } from './presentation.mts';
 import { setupRequirement, type SetupView } from './setup-requirement.mts';
+import { accountJourney } from '../runtime/customer-journey.mts';
 
 export type ReadyModel = SurfaceModel & {
   status: NonNullable<SurfaceModel['status']>;
@@ -73,8 +74,11 @@ export function setupTask(model: ReadyModel, workspace: SetupWorkspace, review: 
   else if (agreement && (!review.dismissed || mode === 'off')) view = 'start';
   else view = access ? 'access' : 'journey';
 
-  const journey = customerJourney(model, { setup: true });
-  const browserAccessReady = Boolean(full && browserTask && view === 'journey');
+  // The app continues only once it can see the account.
+  const browserJourney = Boolean(browserTask) && view === 'journey' && mode === 'full';
+  const account = browserJourney ? accountJourney(status, true) : null;
+  const journey = account ?? customerJourney(model, { setup: true });
+  const browserAccessReady = browserJourney && !account;
   const task = browserAccessReady ? 'browser-access-ready' : view === 'journey' ? `journey:${journey.id}`
     : view === 'consent' ? `consent:${reviewMode}` : view;
   const requirement = browserAccessReady ? 'browser-access-ready' : setupRequirement({ model, view, selected, journey });

@@ -11,6 +11,12 @@ export interface CaptureContext extends ProfileLabels {
   consent_epoch: string;
   incognito?: boolean;
   identity_conflict?: true;
+  /** The site refused the session of this page. */
+  signed_out?: true;
+  /** When the request for the name was sent, or when any other answer arrived. */
+  answered_at?: number | undefined;
+  /** The account the page named before, if it names none now. */
+  prior_account_id?: string | undefined;
 }
 
 export interface CaptureConsent { mode: string; consent_epoch: string }
@@ -73,6 +79,18 @@ export function captureSender(sender: chrome.runtime.MessageSender, extensionId:
   const { id: tabId, incognito } = sender.tab;
   const { documentId } = sender;
   return { tabId, documentId, incognito: incognito === true, senderKey: `${tabId}:${documentId}` };
+}
+
+/** Whether a name was asked for after another answer had arrived, or at that moment. A slow reply proves nothing. */
+export function isLater(named: Pick<CaptureContext, 'answered_at'>, answeredAt: number | undefined) {
+  return named.answered_at !== undefined && answeredAt !== undefined && named.answered_at >= answeredAt;
+}
+
+/** Judges the time of an answer as it arrives or is loaded. A name from ahead of the clock has no time, and any
+ * other answer from there is from now. */
+export function judge(answer: Pick<CaptureContext, 'observed_platform_id' | 'answered_at'>) {
+  const now = Date.now();
+  if ((answer.answered_at ?? 0) > now) answer.answered_at = answer.observed_platform_id === null ? now : undefined;
 }
 
 export function captureSenderKey(sender: chrome.runtime.MessageSender, extensionId: string) {
