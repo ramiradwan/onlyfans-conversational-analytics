@@ -1,0 +1,29 @@
+name: MSIX runner feasibility
+
+# Test the runner on this branch before considering a release check.
+# PASS means a synthetic desktop package registered a local HTTPS feed,
+# opened a window through Explorer and reproduced a redirected lock that
+# its unpackaged copy could not see. GitHub's x64 Windows Server runner
+# uses an administrator account with UAC off. This cannot qualify a normal
+# Windows 11 user, Smart App Control, a production signature or an update.
+on:
+  push:
+    branches: [probe/msix-runner-activation]
+    paths:
+      - .github/workflows/msix-runner-probe.yml
+      - tools/msix-runner-probe/**
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Register, launch and compare the two file views
+        shell: powershell
+        run: ./tools/msix-runner-probe/probe.ps1
