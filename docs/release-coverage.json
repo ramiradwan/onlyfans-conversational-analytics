@@ -1,0 +1,98 @@
+{
+  "changes": [
+    {
+      "fingerprint": "067fc4eac26983cd252f1f18eca54de8c50d17b54736ec4e19b64c6e4cf25bc2",
+      "tests": [
+        "browser-e2e-core",
+        "desktop-native-contracts",
+        "windows-browser-e2e"
+      ],
+      "topic": "access and compatibility",
+      "unchanged": true,
+      "use": "existing-access"
+    },
+    {
+      "fingerprint": "7d1b017a0daaadacd58a4bef639e4ff76c91d6d23e053147b0091fbb6f123946",
+      "tests": [
+        "desktop-native-contracts",
+        "windows-full-regression"
+      ],
+      "topic": "build and delivery",
+      "unchanged": true,
+      "use": "delivery"
+    },
+    {
+      "fingerprint": "81c20be2e704b121d97dc4c50aa79ea792b8dd10cb6a6d5177b53e545d8265c9",
+      "tests": [
+        "browser-e2e-core",
+        "web-build-and-test"
+      ],
+      "topic": "customer choices",
+      "unchanged": true,
+      "use": "existing-choice"
+    },
+    {
+      "fingerprint": "c7f98b2ae97143a98b4e992926d6bfa86a2e535e3d54af3b0da9246cfaa37e67",
+      "tests": [
+        "browser-e2e-catchup",
+        "browser-e2e-core",
+        "windows-browser-e2e"
+      ],
+      "topic": "data flow",
+      "unchanged": true,
+      "use": "existing-flow"
+    },
+    {
+      "fingerprint": "1e49eb003c2f5edd45998c1d25041ddc3ebc0a40fec43ff676648d57f6f7ce9e",
+      "tests": [
+        "browser-e2e-core",
+        "web-build-and-test"
+      ],
+      "topic": "presentation",
+      "unchanged": false,
+      "use": "presentation"
+    },
+    {
+      "fingerprint": "725034859ebfd2cf89f23cfb0ef16066846a9bf6e867dcc07e72546326a6c6c9",
+      "tests": [
+        "backend-fast",
+        "windows-full-regression"
+      ],
+      "topic": "runtime scope",
+      "unchanged": true,
+      "use": "maintenance"
+    },
+    {
+      "fingerprint": "9462e2e3a977178985bc091d68f3c95d5aa34475381fc7fc6bbe4739b25713ea",
+      "tests": [
+        "browser-e2e-catchup",
+        "history coordinator emits stale source through the real signer outbox path",
+        "history permission revocation leaves Creator Vault lifecycle untouched",
+        "test_barrier_survives_reopen_and_vault_disable_reenable",
+        "test_delete_all_command_deletes_managed_vault_scope",
+        "test_exact_source_deadline_survives_indexed_retention[365]",
+        "test_exact_source_deadline_survives_indexed_retention[90]",
+        "test_finite_expiry_uses_original_source_time_and_stale_replay_is_blocked",
+        "test_history_signer_delta_after_delete_is_redacted_and_non_resurrecting",
+        "test_indefinite_policy_fails_closed_and_can_be_exercised_with_explicit_gate",
+        "test_participant_barrier_blocks_snapshot_chat_reconstruction",
+        "test_participant_delete_removes_whole_participant_conversation_and_fences_replay",
+        "test_previous_choice_requires_an_explicit_shared_period",
+        "test_retirement_compacts_the_encrypted_file_once",
+        "test_rows_and_export_exclude_messages_at_or_beyond_ninety_days",
+        "test_selective_and_delete_all_scopes",
+        "test_selective_deletion_barrier_scrubs_matching_raw_ingest_only[participant-participant-1-matching_payload2]",
+        "test_shared_archive_extends_only_unexpired_messages",
+        "test_shortening_finite_policy_enforces_new_boundary_before_return",
+        "test_shortening_then_extending_across_interrupted_cleanup[30]",
+        "test_shortening_then_extending_across_interrupted_cleanup[90]",
+        "test_standalone_restore_retires_exempt_generations_and_verifies_staged_store",
+        "windows-full-regression"
+      ],
+      "topic": "storage and deletion",
+      "unchanged": true,
+      "use": "existing-lifecycle"
+    }
+  ],
+  "schema": 1
+}
