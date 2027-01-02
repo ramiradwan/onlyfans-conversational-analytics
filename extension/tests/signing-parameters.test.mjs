@@ -19,6 +19,7 @@ import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_TIME, TRAVERSAL_KEY, nativeTraversalBody, traversalConfiguration } from './signer-traversal-scenario.mjs';
+import './unread-marks.mjs';
 
 for (const fixture of vectors.fixtures) test(`packaged WebCrypto producer vector ${fixture.name}`, async () => {
   let accepted = false;

@@ -4,6 +4,7 @@ import { DurableIngestOutbox, INGESTION_STORES } from '../transport/durable-outb
 import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
+import { marked } from './unread-marks.mjs';
 
 let sequence = 0;
 const id = () => `10000000-0000-4000-8000-${String(++sequence).padStart(12, '0')}`;
@@ -153,7 +154,7 @@ for (const [name, Outbox] of variants) {
         recent_window_days: 30, page_size: 50, pages_per_wake: 10, request_interval_ms: 0, retry_limit: 2,
       } }),
       session: () => ({ creator_account_id: account, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
-      signer: { async read(request) {
+      signer: { read: marked(async request => {
         calls.push(request.operation);
         if (request.operation === 'identity') return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
         if (request.operation === 'conversations') return { operation: request.operation, success: true, data: {
@@ -165,7 +166,7 @@ for (const [name, Outbox] of variants) {
             text: 'Synthetic history message', sent_at: stamp, direction: 'inbound' }],
           continuation: null, boundary: 'history_start',
         } };
-      } },
+      }) },
     });
     await coordinator.wake();
     assert.deepEqual(calls, ['identity', 'conversations', 'message-page']);

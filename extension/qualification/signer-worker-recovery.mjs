@@ -10,6 +10,7 @@ import { chromium } from '@playwright/test';
 import { SIGNER_RELEASE, signerReleaseFiles, auditInstalledSigner } from './signer-release.mjs';
 import { TRAVERSAL_CHAT_IDS, TRAVERSAL_MESSAGE_IDS, TRAVERSAL_TIME,
   expectedTraversalMessage } from '../tests/signer-traversal-scenario.mjs';
+import { cursorAt } from '../tests/message-site.mjs';
 
 const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = new Map(process.argv.slice(2).map((arg) => {
@@ -165,7 +166,7 @@ try {
   assert.equal(final.outbox.filter((row) => row.change.type === 'message.pending').length, 5);
   assert.equal(JSON.stringify(final.outbox).includes('msg1.'), false);
   assert.deepEqual(cursors.filter((row) => row.conversationId === '101').map((row) => row.cursor),
-    [null, 'msg1.101.899', 'msg1.101.898']);
+    [cursorAt('101'), 'msg1.101.899', 'msg1.101.898']);
   assert.equal(reloads, 1, 'persisted current signing generation avoids repeated refresh on reconstruction');
   const cancelled = await request('cancel-after-callback');
   assert.equal(cancelled.stage, 'cancel-after-callback-rolled-back');

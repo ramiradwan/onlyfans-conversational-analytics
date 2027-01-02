@@ -4,6 +4,8 @@ import test from 'node:test';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { closedInventory, traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
+import { cursorAt } from './message-site.mjs';
+import { marked } from './unread-marks.mjs';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { conversationJob, HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { coordinateAcquisition } from '../transport/catchup-coordinator.mts';
@@ -51,12 +53,12 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
   r.create = (workerInstanceId = crypto.randomUUID()) => new CatchupCoordinator({ outbox, clock: () => r.clock, dailyCap: cap,
     configuration: () => r.config, session: () => r.session, captureState: async () => r.state,
     workerInstanceId, delay: async () => {},
-    signer: { async read(request) {
+    signer: { read: marked(async request => {
       r.calls.push({ operation: request.operation, cursor: request.parameters.query.cursor,
         chat: request.parameters.conversationId });
       if (read) return read(request, r);
       return page(request.operation, request.operation === 'conversations' ? list : messages[request.parameters.conversationId]);
-    } },
+    }) },
     rpc: async (operation, request, { signal }) => {
       signal.throwIfAborted();
       r.rpcs.push({ operation, ...structuredClone(request) });
@@ -74,7 +76,7 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
     observedAt: stamp(), creatorPlatformId: '9001', conversationId: value.chat_id }));
   r.history = (read, options = {}) => new HistoryAcquisitionCoordinator({ outbox, clock: () => r.clock,
     configuration: () => r.config, session: () => r.session, now: () => new Date(r.clock).toISOString(),
-    delay: async () => {}, signer: { read }, ...options });
+    delay: async () => {}, signer: { read: marked(read) }, ...options });
   return r;
 }
 
@@ -290,7 +292,7 @@ for (const [statuses, verdict] of [[[404, 410], 'gone'], [[410, 403], 'refused']
       assert.equal(attempts.length, before + 1);
     }
     assert.equal((await job()).phase, 'complete');
-    assert.deepEqual(attempts, Array(14).fill(['message-page', 'missing', null]));
+    assert.deepEqual(attempts, Array(14).fill(['message-page', 'missing', cursorAt('missing')]));
     assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).reconciled_through, new Date(r.clock).toISOString());
   });
 }
@@ -367,8 +369,8 @@ test('a failed check leaves the earliest missing interval to the reading across 
   const calls = [];
   const read = q => {
     calls.push(q.parameters.query.cursor);
-    return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'older')
-      : page(q.operation, [message('missed'), message('prior', '101', -900_001)], 'earlier');
+    return q.parameters.query.cursor === cursorAt('101') ? page(q.operation, [message('recent')], cursorAt('101', '20'))
+      : page(q.operation, [message('missed'), message('prior', '101', -900_001)], cursorAt('101', '10'));
   };
   for (const phase of ['history', 'complete']) {
     r.clock += 60_000;
@@ -378,7 +380,7 @@ test('a failed check leaves the earliest missing interval to the reading across 
     assert.equal((await r.outbox.historyJob(id)).phase, phase);
     assert.equal((await r.evidence('conversation.head_reconciled')).length, phase === 'history' ? 0 : 1);
   }
-  assert.deepEqual(calls, [null, 'older']);
+  assert.deepEqual(calls, [cursorAt('101'), cursorAt('101', '20')]);
   assert.deepEqual(await r.ids(), ['found', 'missed', 'prior', 'recent']);
   assert.equal((await r.evidence('conversation.history_started')).length, 0);
   assert.equal((await r.evidence('conversation.head_reconciled'))[0].reconciled_through, new Date(r.clock - 60_000).toISOString());
@@ -438,7 +440,7 @@ test('a previous worker’s failed job starts at the head without repeating comp
     return page(q.operation, []);
   });
   await history.wake();
-  assert.deepEqual(calls, [['101', null]]);
+  assert.deepEqual(calls, [['101', cursorAt('101')]]);
   assert.equal((await r.outbox.historyJob(saved.job_id)).phase, 'complete');
   assert.equal((await r.evidence('conversation.history_started')).length, 1);
 });
@@ -504,7 +506,7 @@ test('half-lease renewal waits for the older history page before handing the cha
   await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '101', record_kind: 'full',
     platform_user_id: '101', display_name: null, updated_at: stamp() } });
   const history = r.history(async q => {
-    if (q.parameters.query.cursor === null) return page(q.operation, [message('recent')], 'previous');
+    if (q.parameters.query.cursor === cursorAt('101')) return page(q.operation, [message('recent')], cursorAt('101', '20'));
     r.clock += 1000;
     renew();
     await r.coordinator.running;
@@ -591,7 +593,7 @@ test('catch-up binds observations to the inventory peer independently of the con
     }
     assert.equal(request.historyEvidence, 'connector-history/v1');
     assert.equal(request.counterpartyId, 'peer');
-    assert.deepEqual(request.parameters, { conversationId: 'room', query: { limit: 100, cursor: null } });
+    assert.deepEqual(request.parameters, { conversationId: 'room', query: { limit: 100, cursor: cursorAt('room') } });
     return page(request.operation, [{ ...message('older', 'room'), sender_platform_user_id: 'peer' }]);
   } });
   await r.coordinator.wake('admission');
@@ -603,7 +605,7 @@ test('catch-up binds observations to the inventory peer independently of the con
 test('internal gap below a stored newest message is read to boundary', async () => {
   const r = await rig({ read: async (q) => q.operation === 'conversations'
     ? page(q.operation, [{ ...conversation('101', stamp(-60_000)), head_message_id: 'top' }])
-    : q.parameters.query.cursor === null ? page(q.operation, [message('top')], 'older')
+    : q.parameters.query.cursor === cursorAt('101') ? page(q.operation, [message('top')], cursorAt('101', '20'))
       : page(q.operation, [message('gap', '101', -300_000), message('old', '101', -900_001)]) });
   await r.passive(message('top'));
   await r.coordinator.wake();
@@ -678,7 +680,7 @@ test('a failed chat owes the heads from later catch-ups, without accumulating ho
 
 test('the listed head may already be stored, but only in the same conversation', async () => {
   for (const chat of ['101', '102']) {
-    const r = await rig({ list: [conversation('101', stamp(-300_000))], messages: { '101': [] } });
+    const r = await rig({ list: [conversation('101', stamp(-300_000))], messages: { '101': [message('other')] } });
     await r.passive(message('m101', chat));
     await r.coordinator.wake();
     assert.equal((await r.evidence('check.chat_reconciled')).length, chat === '101' ? 1 : 0);
@@ -708,7 +710,7 @@ test('a queued check cannot erase a later refusal or spend a second request on i
   const read = q => {
     if (q.operation === 'conversations') return page(q.operation, list);
     if (q.parameters.conversationId !== '101') return page(q.operation, []);
-    return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'next')
+    return q.parameters.query.cursor === cursorAt('101') ? page(q.operation, [message('recent')], cursorAt('101', '20'))
       : page(q.operation, [{ ...message('first'), sender_platform_user_id: 'other' }]);
   };
   const r = await rig({ budget: 1, existing, list, read });
@@ -759,7 +761,7 @@ test('the first reading cannot certify a listed message that no page contained',
   const history = r.history(q => {
     if (q.operation === 'identity') return { success: true, operation: 'identity', data: { id: '9001' } };
     if (q.operation === 'conversations') return page(q.operation, [conversation('101', stamp())]);
-    return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'next')
+    return q.parameters.query.cursor === cursorAt('101') ? page(q.operation, [message('recent')], cursorAt('101', '20'))
       : page(q.operation, [message('older')]);
   });
   await assert.rejects(history.wake(), { code: 'missing_head' });

@@ -205,8 +205,8 @@ export function normalizeMessageRecord(record: unknown, {
   }
 }
 
-// Only qualify a page when its actual request scope is available. Partial
-// responses and opaque native continuations can still supply individual rows.
+// Only qualify a page when its actual request scope is available. A partial
+// response or an address the connector would not build supplies individual rows.
 export interface ObservedRequest {
   method: string | null;
   url: URL;
@@ -217,11 +217,12 @@ export interface ObservedRequest {
 export function normalizeMessagePage({ accountId, conversationId, method, url, status, contentType, body }:
   ObservedRequest & { accountId: string; conversationId: string | null; body: unknown }) {
   if (method !== 'GET' || !isRecord(body) || !conversationId
-    || !(Object.hasOwn(body, 'hasMore') || Object.hasOwn(body, 'next_cursor'))
-    || url.searchParams.has('id')) return null;
+    || !(Object.hasOwn(body, 'hasMore') || Object.hasOwn(body, 'next_cursor'))) return null;
   const query: NonNullable<MessagePageParameters['query']> = {};
   if (url.searchParams.has('limit')) query.limit = Number(url.searchParams.get('limit'));
   if (url.searchParams.has('offset')) query.cursor = url.searchParams.get('offset');
+  // The connector's cursor for the messages below `id`. The connector compares it with the address.
+  if (url.searchParams.has('id')) query.cursor = `msg1.${conversationId}.${url.searchParams.get('id')}`;
   try {
     const page = normalizeObservedHistory({
       accountId, parameters: { conversationId, query }, method, url: url.href, status, contentType: contentType ?? '', body,

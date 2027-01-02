@@ -21,6 +21,8 @@ import {
 } from '../transport/read-only-signer-normalization.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
+import { cursorAt } from './message-site.mjs';
+import { marked } from './unread-marks.mjs';
 
 const ACCOUNT = 'creator-account-1';
 let idSequence = 0;
@@ -418,7 +420,7 @@ test('history coordinator permits signer-owned safe bootstrap/renewal and emits 
   const state = await durable.initialize();
   const calls = [];
   const signer = {
-    async read(request) {
+    read: marked(async request => {
       const canonicalRequest = buildOperationRequest(request.operation, request.parameters);
       calls.push(request);
       if (request.operation === 'identity') {
@@ -427,7 +429,7 @@ test('history coordinator permits signer-owned safe bootstrap/renewal and emits 
       }
       if (request.operation === 'conversations') {
         assert.equal(canonicalRequest.url.pathname, '/api2/v2/chats');
-        assert.equal(canonicalRequest.url.search, request.operation === 'message-page' ? '?limit=50&order=desc' : '?limit=50');
+        assert.equal(canonicalRequest.url.search, '?limit=50');
         return {
           operation: 'conversations',
           success: true,
@@ -444,7 +446,7 @@ test('history coordinator permits signer-owned safe bootstrap/renewal and emits 
         };
       }
       assert.equal(canonicalRequest.url.pathname, '/api2/v2/chats/chat-1/messages');
-      assert.equal(canonicalRequest.url.search, request.operation === 'message-page' ? '?limit=50&order=desc' : '?limit=50');
+      assert.equal(canonicalRequest.url.search, '?limit=50&id=9007199254740991&order=desc');
       return {
         operation: 'message-page',
         success: true,
@@ -461,7 +463,7 @@ test('history coordinator permits signer-owned safe bootstrap/renewal and emits 
           boundary: 'history_start',
         },
       };
-    },
+    }),
   };
   let tick = 0;
   const coordinator = new HistoryAcquisitionCoordinator({
@@ -500,7 +502,7 @@ test('history coordinator permits signer-owned safe bootstrap/renewal and emits 
   assert.deepEqual(calls.map((call) => call.parameters), [
     {},
     { query: { limit: 50, cursor: null } },
-    { conversationId: 'chat-1', query: { limit: 50, cursor: null } },
+    { conversationId: 'chat-1', query: { limit: 50, cursor: cursorAt('chat-1') } },
   ]);
   assert.ok(calls.every((call) => call.refreshMode === 'allow'));
   const changes = (await durable.entries()).map((entry) => entry.change);
@@ -594,7 +596,7 @@ test('history scheduling finds pending work and closes a generation beyond 10,00
 
   const messageReads = [];
   const signer = {
-    async read(request) {
+    read: marked(async request => {
       assert.equal(request.operation, 'message-page');
       messageReads.push(request.parameters.conversationId);
       return {
@@ -602,7 +604,7 @@ test('history scheduling finds pending work and closes a generation beyond 10,00
         success: true,
         data: { items: [], continuation: null, boundary: 'history_start' },
       };
-    },
+    }),
   };
   const coordinator = new HistoryAcquisitionCoordinator({
     outbox: durable,
@@ -1360,7 +1362,7 @@ test('a list that fails on a later page closes before any chat is read and start
     updated_at: '2026-07-19T08:00:00Z',
   }));
   const signer = {
-    async read(request) {
+    read: marked(async request => {
       const ok = (data) => ({ operation: request.operation, success: true, data });
       if (request.operation === 'identity') return ok({ id: 'creator-platform-1' });
       if (request.operation === 'message-page') {
@@ -1376,7 +1378,7 @@ test('a list that fails on a later page closes before any chat is read and start
       return pageFails ? { operation: 'conversations', success: false, data: null,
         response: { status: 503, failure_code: 'upstream_unavailable' } }
         : ok({ items: entries.slice(2), continuation: null, boundary: 'inventory_end' });
-    },
+    }),
   };
   const coordinator = new HistoryAcquisitionCoordinator({
     outbox: durable, signer, idFactory: id, now: () => new Date(clock).toISOString(), clock: () => clock,
@@ -1503,7 +1505,7 @@ test('recent_window_days prioritizes recent conversations and named arrivals joi
     updated_at: updatedAt,
   });
   const signer = {
-    async read(request) {
+    read: marked(async request => {
       if (request.operation === 'identity') {
         return { operation: 'identity', success: true, data: { id: 'creator-platform-1' } };
       }
@@ -1531,7 +1533,7 @@ test('recent_window_days prioritizes recent conversations and named arrivals joi
         success: true,
         data: { items: [], continuation: null, boundary: 'history_start' },
       };
-    },
+    }),
   };
   const coordinator = new HistoryAcquisitionCoordinator({
     outbox: durable,

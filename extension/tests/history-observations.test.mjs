@@ -3,6 +3,8 @@ import test from 'node:test';
 import { normalizeMessagePage, normalizeMessageRecord } from '../capture/normalization.mts';
 import { normalizeSignerMessagePage } from '../transport/read-only-signer-normalization.mts';
 import { createSignerReleaseFixture, EXPECTED_ID } from './signer-release-fixture.mjs';
+import { cursorAt } from './message-site.mjs';
+import './unread-marks.mjs';
 
 const now = '2026-03-01T10:00:00.000Z';
 const context = { observedAt: now, creatorPlatformId: EXPECTED_ID, conversationId: 'room', counterpartyId: 'peer' };
@@ -20,7 +22,8 @@ async function authenticated(body) {
   await provider.read({ operation: 'identity', refreshMode: 'allow' });
   const before = fixture.calls.reads.length;
   fixture.reply = () => fixture.response(body);
-  const read = await provider.read({ operation: 'message-page', parameters: { conversationId: 'room' },
+  const read = await provider.read({ operation: 'message-page',
+    parameters: { conversationId: 'room', query: { cursor: cursorAt('room') } },
     historyEvidence: 'connector-history/v1', counterpartyId: 'peer', refreshMode: 'never' });
   assert.equal(read.success, true);
   assert.equal(fixture.calls.reads.length, before + 1);

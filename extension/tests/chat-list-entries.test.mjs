@@ -7,6 +7,7 @@ import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { createSignerReleaseFixture } from './signer-release-fixture.mjs';
 import { closedInventory, traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR,
   TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
+import './unread-marks.mjs';
 
 const START = Date.parse(TRAVERSAL_TIME);
 const DAY = 86_400_000;

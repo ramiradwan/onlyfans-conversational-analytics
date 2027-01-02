@@ -1,3 +1,5 @@
+import { cursorAt } from '../../../extension/tests/message-site.mjs';
+
 const PLATFORM_ORIGIN = 'https://onlyfans.com';
 const PLATFORM_SOCKET = 'wss://ws2.onlyfans.com/ws3/17';
 const BRAIN_ORIGIN = 'http://bridge.localhost:17871';
@@ -94,6 +96,8 @@ export class SyntheticPlatform {
     this.requestCounts = { history_list: 0, history_messages: 0, catchup_list: 0,
       catchup_messages: 0, canary_list: 0, identity: 0 };
     this.catchupChats = new Map();
+    // A message request without a position clears the unread mark of its chat.
+    this.clearedMarks = [];
   }
 
   seedCatchup(chatId, messageId, sentAt) {
@@ -109,10 +113,12 @@ export class SyntheticPlatform {
     if (request.operation === 'identity') return { success: true, operation: 'identity', data: { id: SYNTHETIC.creatorId } };
     const inventory = request.operation === 'conversations';
     if (!inventory && request.operation !== 'message-page') throw new Error('Unexpected synthetic operation');
+    const chat = request.parameters?.conversationId;
     const items = inventory ? [...this.catchupChats].map(([id, messages]) => ({ id, platform_user_id: id,
-      display_name: null, updated_at: messages[0].sent_at })) : this.catchupChats.get(request.parameters.conversationId);
+      display_name: null, updated_at: messages[0].sent_at })) : this.catchupChats.get(chat);
     const cursor = request.parameters?.query?.cursor ?? null;
-    if (!items || cursor !== null) throw new Error('Unexpected synthetic continuation');
+    if (!inventory && cursor === null) this.clearedMarks.push(chat);
+    if (!items || cursor !== (inventory ? null : cursorAt(chat))) throw new Error('Unexpected synthetic continuation');
     return { success: true, operation: request.operation, data: { items: structuredClone(items),
       continuation: null, boundary: inventory ? 'inventory_end' : 'history_start' } };
   }
@@ -297,6 +303,9 @@ export class SyntheticPlatform {
   }
 
   assertFailClosed() {
+    if (this.clearedMarks.length > 0) {
+      throw new Error(`Message requests cleared unread marks: ${JSON.stringify(this.clearedMarks)}`);
+    }
     if (this.mutationAttempts.length > 0) {
       throw new Error(`Synthetic platform observed mutation attempts: ${JSON.stringify(this.mutationAttempts)}`);
     }

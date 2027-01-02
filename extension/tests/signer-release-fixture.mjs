@@ -1,6 +1,7 @@
 import fixtureRule from './fixtures/packaged-signing-rule.json' with { type: 'json' };
 import { createChromeBrowserSigningProvider } from 'local-authenticated-read-connector/browser-signing';
 import { guardMainWorldDispatch } from '../transport/read-only-frozen-tab-guard.mts';
+import { receiveRequest } from './message-site.mjs';
 
 export const EXPECTED_ID = '9001';
 export const TIMESTAMP = Date.parse('2026-09-11T12:00:00.000Z');
@@ -144,6 +145,7 @@ export function createSignerReleaseFixture({
         const url = new URL(request.url);
         assert.equal(url.origin, ORIGIN);
         calls.reads.push(structuredClone(request));
+        receiveRequest(url);
         const signature = await signSyntheticRequest(f.rule, request.headers.time,
           `${url.pathname}${url.search}`, request.headers['user-id']);
         result = await (request.headers.sign === signature ? f.reply(request) : f.controlReply(request));

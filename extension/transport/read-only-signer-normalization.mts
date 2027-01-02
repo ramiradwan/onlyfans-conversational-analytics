@@ -65,8 +65,9 @@ function normalizedObservation({ eventType, record, observedAt, creatorPlatformI
 }
 
 export function normalizeSignerConversation(record: unknown, context: ObservationContext) {
-  requireExactRecord(record, CONVERSATION_KEYS, 'conversation', ['head_message_id', 'head_sent_at']);
-  if ((Object.hasOwn(record, 'head_message_id') && !canonicalIdentifier(record.head_message_id))
+  requireExactRecord(record, CONVERSATION_KEYS, 'conversation',
+    ['head_message_id', 'head_sent_at', 'head_sender_platform_user_id']);
+  if (['head_message_id', 'head_sender_platform_user_id'].some(key => Object.hasOwn(record, key) && !canonicalIdentifier(record[key]))
     || (Object.hasOwn(record, 'head_sent_at') && (typeof record.head_sent_at !== 'string'
       || normalizedTimestamp(record.head_sent_at) === null))) invalidCanonical();
   if (!canonicalIdentifier(record.id) || !canonicalIdentifier(record.platform_user_id)

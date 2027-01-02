@@ -1,9 +1,11 @@
 // Readings and message checks of a synthetic account with three chats, over the extension's own store.
 import assert from 'node:assert/strict';
+import { buildOperationRequest } from 'local-authenticated-read-connector/browser-signing';
 import { CatchupCoordinator } from '../transport/catchup-coordinator.mts';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
+import { clearedMarks, receiveRequest } from './message-site.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR } from './signer-traversal-scenario.mjs';
 
 export const DAY = 86_400_000;
@@ -33,6 +35,7 @@ export async function readingRig() {
     const ok = data => ({ operation, success: true, data });
     if (operation === 'identity') return ok({ id: TRAVERSAL_CREATOR });
     if (operation === 'message-page') {
+      receiveRequest(buildOperationRequest(operation, parameters).url);
       r.chatsRead.push(parameters.conversationId);
       return ok({ items: r.messages(parameters.conversationId, r.round), continuation: null, boundary: 'history_start' });
     }
@@ -57,6 +60,7 @@ export async function readingRig() {
     allowed = storage.transactions.length + TRANSACTIONS;
     await coordinator.wake().catch(error => { if (!r.listFails) throw error; }).finally(() => { allowed = Infinity; });
     coordinator.stop();
+    assert.deepEqual(clearedMarks, []);
   };
   r.check = async () => {
     const coordinator = new CatchupCoordinator({ ...shared, dailyCap: 1000,
@@ -67,6 +71,7 @@ export async function readingRig() {
     await coordinator.wake();
     coordinator.stop();
     assert.equal((await outbox.historyJob('catchup:active')).phase, 'completed');
+    assert.deepEqual(clearedMarks, []);
   };
   r.acknowledge = () => outbox.acknowledge(outbox.identityState().last_source_seq);
   return r;

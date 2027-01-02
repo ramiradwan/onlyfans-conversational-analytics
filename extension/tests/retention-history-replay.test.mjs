@@ -4,6 +4,7 @@ import test from 'node:test';
 import { DurableIngestOutbox } from '../transport/durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
+import { marked } from './unread-marks.mjs';
 
 const ACCOUNT = 'retention-history-account';
 let idSequence = 0;
@@ -18,7 +19,7 @@ test('history coordinator emits stale source through the real signer outbox path
   const state = await durable.initialize();
   const calls = [];
   const signer = {
-    async read(request) {
+    read: marked(async request => {
       calls.push(request.operation);
       if (request.operation === 'identity') {
         return {
@@ -60,7 +61,7 @@ test('history coordinator emits stale source through the real signer outbox path
           boundary: 'history_start',
         },
       };
-    },
+    }),
   };
   let tick = 0;
   const coordinator = new HistoryAcquisitionCoordinator({

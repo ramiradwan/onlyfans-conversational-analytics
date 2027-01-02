@@ -12,6 +12,8 @@ import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME, TRAVERSAL_KEY,
   TRAVERSAL_CHAT_IDS, TRAVERSAL_MESSAGE_IDS, nativeTraversalBody, traversalConfiguration,
   expectedTraversalMessage } from './signer-traversal-scenario.mjs';
+import { cursorAt } from './message-site.mjs';
+import './unread-marks.mjs';
 
 const variants = [
   ['authoring', DurableIngestOutbox, createIndexedDbIngestionStorage],
@@ -94,7 +96,7 @@ for (const [name, Outbox, storageFactory] of variants) {
       assert.equal(bodies.length, 5);
       assert.equal(JSON.stringify([rows, bodies]).includes('msg1.'), false, 'opaque cursors never enter ingestion frames');
     });
-    assert.deepEqual(cursors.filter((row) => row.conversationId === '101').map((row) => row.cursor), [null, 'msg1.101.899', 'msg1.101.898']);
+    assert.deepEqual(cursors.filter((row) => row.conversationId === '101').map((row) => row.cursor), [cursorAt('101'), 'msg1.101.899', 'msg1.101.898']);
     assert.equal(f.calls.reloads, 1, 'reconstruction retains the current account signing generation');
   });
 }
@@ -203,7 +205,7 @@ for (const variant of variants) {
     h.coordinator.stop();
   });
 
-  test(`${name}: a persisted cursor moved to another conversation is rejected by the installed signer`, async () => {
+  test(`${name}: a persisted cursor moved to another conversation is refused before the signer sends it`, async () => {
     const h = await releaseHarness(variant);
     h.f.reply = (request) => h.f.response(request.operation === 'identity' ? { id: TRAVERSAL_CREATOR }
       : { list: [{ id: '102', withUser: { id: '102' } }], hasMore: false });
@@ -211,7 +213,7 @@ for (const variant of variants) {
     const job = (await h.outbox.historyJobs().then(jobs => jobs.filter(job => job.kind !== 'catchup_control'))).find((item) => item.kind === 'conversation');
     await h.outbox.saveHistoryJob({ ...job, cursor: 'msg1.101.900' });
     const requests = h.f.calls.reads.length;
-    await assert.rejects(h.coordinator.wake(), { name: 'IntentValidationError' });
+    await assert.rejects(h.coordinator.wake(), { code: 'invalid_request' });
     const failed = await h.outbox.historyJob(job.job_id);
     assert.equal(failed.last_error_code, 'invalid_request');
     assert.equal(failed.cursor, 'msg1.101.900'); assert.equal(failed.boundary, null);

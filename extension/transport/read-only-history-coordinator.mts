@@ -1,7 +1,7 @@
 import { prepareSigningDependency } from '../runtime/signing-parameters.mts';
 import { abortError, awaitWithAbort, notifyHistoryStateChanged } from './acquisition-lifecycle.mts';
 import { AcquisitionAllowance } from './acquisition-allowance.mts';
-import { historyReadOptions } from './history-page.mts';
+import { historyReadOptions, messagePageCursor } from './history-page.mts';
 import { MAX_PAGE_LIMIT, MAX_CURSOR_LENGTH, SAFE_CURSOR, SIGNING_FAILURE_CODES,
   SIGNING_VALIDATION_CODES, publicSigningError } from 'local-authenticated-read-connector/browser-signing';
 import {
@@ -940,7 +940,7 @@ export class HistoryAcquisitionCoordinator {
         ...historyReadOptions(job.counterparty_id),
         parameters: {
           conversationId: job.conversation_id,
-          query: { limit: policy.page_size, cursor: job.cursor },
+          query: { limit: policy.page_size, cursor: messagePageCursor(job.conversation_id, job.cursor) },
         },
         refreshMode: 'allow',
         signal,
