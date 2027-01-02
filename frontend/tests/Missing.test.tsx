@@ -2,7 +2,7 @@ import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { Missing, ReadSign, RestartExplained } from '../src/components/ui/Missing';
+import { Missing, ReadSign } from '../src/components/ui/Missing';
 import { bridgeTransportStore as store } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import { connectionGrace } from '../src/utils/connectionGrace';
@@ -23,6 +23,7 @@ afterEach(() => {
   connectionGrace.dispose();
   history.replaceState(null, '', '/');
   Reflect.deleteProperty(navigator, 'clipboard');
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -91,18 +92,39 @@ it.each([null, failure.next])('selects the safe text only once after copy failed
   expect(dialog.querySelector('pre')?.textContent).toBe(selected);
 });
 
-it.each(['2.0.7', 'private-name', '1.2.3/private'])('copies only a numeric version (%s)', async server_version => {
+it('shows and copies the version that Windows shows and the last failures, which only the window of the app has', async () => {
+  const entries = ['2026-07-01T14:50:01Z 1.0.13.0 inbox inbox_damaged ProjectionDamaged app.transport.manager:1158 x1 4f2a9c01',
+    '2026-07-01T14:50:09Z 1.0.13.0 app child_stopped - - x1 77aa0102'];
+  const invoke = vi.fn(async (..._call: unknown[]): Promise<unknown> => ({ failure: null, version: '1.0.13.0', entries }));
+  vi.stubGlobal('__TAURI__', { core: { invoke } });
   store.bindAccount('private-account');
   store.acceptSession({ creator_account_id: 'private-account', bridge_session_id: 'private-session', connection_id: 'private-connection',
-    negotiated_protocol_version: '2', server_version });
+    negotiated_protocol_version: '2', server_version: '0.7.5' });
   const write = vi.fn().mockResolvedValue(undefined);
-  const { copy } = open(write);
+  const { dialog, copy } = open(write);
+  const above = within(dialog).getByRole('button', { name: 'Copy details' });
+  await act(async () => {});
+  expect(invoke.mock.calls).toEqual([['desktop_window', { action: 'details' }]]);
+  expect(within(dialog).getByText(/^unknown · \d\d:\d\d · version 1\.0\.13\.0$/)).toBeTruthy();
+  const shown = dialog.querySelector('pre')!;
+  expect(shown.textContent).toBe(entries.join('\n'));
+  // The entries arrive later, so they come below everything that is already there.
+  expect(above.compareDocumentPosition(shown) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   await copy();
-  const text = write.mock.calls[0]![0];
+  const text: string = write.mock.calls[0]![0];
   expect(text).not.toContain('private');
-  expect(text.includes('Version:')).toBe(server_version === '2.0.7');
-  if (server_version === '2.0.7') expect(text).toContain('Version: 2.0.7');
+  expect(text).not.toContain('0.7.5');
+  expect(text.split('\n').slice(-4)).toEqual(['Version: 1.0.13.0', 'Last entries:', ...entries]);
 });
+
+it.each([undefined, { core: { invoke: async () => { throw new Error('refused'); } } }, { core: { invoke: async () => ({ version: 1 }) } }])(
+  'leaves the version out where the window does not give it (%#)', async shell => {
+    vi.stubGlobal('__TAURI__', shell);
+    const write = vi.fn().mockResolvedValue(undefined);
+    const { dialog, copy } = open(write);
+    await copy();
+    expect(dialog.textContent + write.mock.calls[0]![0]).not.toMatch(/version|entries/i);
+  });
 
 it.each([
   ['conversations', 'Conversations'], ['dashboard', 'Your numbers'], ['analytics', 'Analytics'],
@@ -151,7 +173,7 @@ it('uses a closed ring for counts without a scheduled attempt', () => {
   expect(screen.getByRole('dialog').textContent).not.toContain('Next try');
 });
 
-it.each(['repeats', 'restart', 'invalid', 'none'] as const)('uses the shared ending for %s', recovery => {
+it.each(['repeats', 'invalid', 'none'] as const)('uses the shared ending for %s', recovery => {
   const problem = { ...failure, recovery, next: recovery === 'repeats' ? failure.next : null };
   const { container } = render(<ThemeProvider theme={theme}>
     <ReadSign failure={problem} />
@@ -165,7 +187,6 @@ it.each(['repeats', 'restart', 'invalid', 'none'] as const)('uses the shared end
   }
   expect(button?.dataset.phase).toBe(recovery === 'repeats' ? 'waiting' : 'closed');
   expect(container.querySelector('[data-read="resting"] [data-placeholder]')).toBeTruthy();
-  expect(screen.queryAllByText(/Quit the app from/)).toHaveLength(recovery === 'restart' ? 1 : 0);
   const title = screen.getByText('Messages couldn’t load.');
   expect(title.getAttribute('role')).toBe('status');
   fireEvent.click(button!);
@@ -203,15 +224,4 @@ it.each([true, false])('keeps focus in the returning part with details open = %s
   rerender(view(false));
   await act(async () => {});
   expect(screen.getByRole('region').contains(document.activeElement)).toBe(true);
-});
-
-it('gives the restart instruction once across sections of the same page', () => {
-  const problem = { missing: 'inbox', recovery: 'restart' } as const;
-  render(<ThemeProvider theme={theme}>
-    <Missing failure={problem}><i /></Missing>
-    <RestartExplained.Provider value>
-      <Missing failure={{ ...problem, missing: 'analysisSettings' }}><i /></Missing>
-    </RestartExplained.Provider>
-  </ThemeProvider>);
-  expect(screen.getAllByText(/Quit the app from/)).toHaveLength(1);
 });

@@ -9,16 +9,6 @@ const FAST_SECONDS: u64 = 30;
 const ABSOLUTE_SECONDS: u64 = 900;
 const SILENCE_SECONDS: u64 = 15;
 
-/// The owned child may exit before its final status frame is read. This is
-/// failure classification only; an exit code never grants listener admission.
-pub fn startup_exit_error(code: u32) -> &'static str {
-    if code == 78 {
-        "child_recovery_required"
-    } else {
-        "child_start_failed"
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 enum Phase {
@@ -28,17 +18,6 @@ enum Phase {
     Migrating,
     Validating,
     ReadyToCheckListener,
-    RecoveryRequired,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Reason {
-    RetainedData,
-    WriterConflict,
-    Maintenance,
-    Cancelled,
-    Installation,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,13 +26,9 @@ struct Frame {
     schema: String,
     seq: u32,
     phase: Phase,
-    #[serde(deserialize_with = "required_reason")]
-    reason: Option<Reason>,
-}
-fn required_reason<'de, D: serde::Deserializer<'de>>(
-    decoder: D,
-) -> Result<Option<Reason>, D::Error> {
-    Option::<Reason>::deserialize(decoder)
+    /// Always there and always null.
+    #[serde(rename = "reason")]
+    _reason: (),
 }
 
 pub struct Supervisor {
@@ -104,8 +79,6 @@ impl Supervisor {
                 || frame.seq != self.sequence + 1
                 || frame.phase < self.phase
                 || self.ready()
-                || self.phase == Phase::RecoveryRequired
-                || (frame.phase == Phase::RecoveryRequired) != frame.reason.is_some()
                 || (self.sequence == 0 && frame.phase != Phase::Starting)
             {
                 return Err("bootstrap_transition_invalid");
@@ -117,9 +90,6 @@ impl Supervisor {
             }
             self.phase = frame.phase;
             self.updated |= matches!(self.phase, Phase::Checkpointing | Phase::Migrating);
-            if self.phase == Phase::RecoveryRequired {
-                return Err("child_recovery_required");
-            }
         }
         Ok(())
     }
@@ -136,7 +106,6 @@ impl Supervisor {
             Phase::Migrating => "migrating",
             Phase::Validating => "validating",
             Phase::ReadyToCheckListener => "ready-to-check-listener",
-            Phase::RecoveryRequired => "recovery-required",
         };
         (name, self.updated)
     }
@@ -153,7 +122,7 @@ impl Supervisor {
     }
     pub fn check_deadline(&self, now: Instant) -> Result<(), &'static str> {
         let phase_seconds = match self.phase {
-            Phase::Starting | Phase::ReadyToCheckListener | Phase::RecoveryRequired => FAST_SECONDS,
+            Phase::Starting | Phase::ReadyToCheckListener => FAST_SECONDS,
             Phase::Checking | Phase::Checkpointing | Phase::Validating => 300,
             Phase::Migrating => 600,
         };
@@ -408,15 +377,23 @@ mod tests {
     }
 
     #[test]
-    fn refusal_exit_and_status_frame_share_a_closed_recovery_outcome() {
+    fn a_status_frame_carries_no_reason_and_no_phase_of_its_own() {
         let start = Instant::now();
-        let mut status = Supervisor::new(start);
-        status.receive(&frame(1, "starting"), start).unwrap();
-        let result = status.receive(b"{\"schema\":\"ofca-bootstrap-status/v1\",\"seq\":2,\"phase\":\"recovery-required\",\"reason\":\"maintenance\"}\n", start);
-        assert_eq!(result, Err(startup_exit_error(78)));
-        assert!(!status.ready());
-        for code in [0, 1, 75, u32::MAX] {
-            assert_eq!(startup_exit_error(code), "child_start_failed");
+        for (phase, reason) in [
+            ("recovery-required", "null"),
+            ("checking", "\"maintenance\""),
+            ("checking", "{}"),
+        ] {
+            let mut status = Supervisor::new(start);
+            status.receive(&frame(1, "starting"), start).unwrap();
+            let line = format!("{{\"schema\":\"ofca-bootstrap-status/v1\",\"seq\":2,\"phase\":\"{phase}\",\"reason\":{reason}}}\n");
+            assert_eq!(
+                status.receive(line.as_bytes(), start),
+                Err("bootstrap_frame_invalid")
+            );
         }
+        let without =
+            b"{\"schema\":\"ofca-bootstrap-status/v1\",\"seq\":1,\"phase\":\"starting\"}\n";
+        assert!(Supervisor::new(start).receive(without, start).is_err());
     }
 }

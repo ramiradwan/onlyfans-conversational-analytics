@@ -10,6 +10,8 @@ mod handoff_contract;
 mod policy;
 #[path = "../../src/prerequisite.rs"]
 mod prerequisite;
+#[path = "../../src/recovery.rs"]
+mod recovery;
 #[path = "../../src/servicing.rs"]
 mod servicing;
 #[path = "../../src/servicing_feed.rs"]
@@ -423,7 +425,11 @@ fn main() {
                 "The app stopped to protect your saved data. Your files were left unchanged.",
             )
         });
-        prerequisite::show_failure("runtime_installation_conflict");
+        prerequisite::show_failure(
+            "runtime_installation_conflict",
+            deployment::Newest::Unknown,
+            std::ptr::null_mut(),
+        );
         let (hwnd, labels) = closer.join().unwrap();
         println!(
             "{}",
@@ -444,8 +450,8 @@ fn main() {
         )),
         "installation-invalid" => Some((
             "invalid_installation",
-            "This installation could not be verified",
-            "The app stopped before opening your saved data.",
+            "Conversation Analytics needs to be installed again",
+            "Some of its files are missing or changed. Your saved data stays on this PC.",
         )),
         "servicing-invalid" => Some((
             "servicing_intent_invalid",
@@ -468,7 +474,7 @@ fn main() {
         let closer = std::thread::spawn(move || {
             close_failure(prerequisite::FAILURE_STATE, Some(reason), heading, message)
         });
-        prerequisite::show_failure(reason);
+        prerequisite::show_failure(reason, deployment::Newest::Unknown, std::ptr::null_mut());
         let (hwnd, labels) = closer.join().unwrap();
         println!(
             "{}",

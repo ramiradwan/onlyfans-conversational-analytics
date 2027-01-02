@@ -68,10 +68,9 @@ export function extensionLabel(connection: ExtensionConnection): (typeof EXTENSI
   }
 }
 
-/** What follows when the app couldn't prepare the inbox and the counts. Only a new start rebuilds a damaged inbox.
- * Null while nothing failed. */
+/** What follows when the app couldn't prepare the inbox and the counts. Null while nothing failed. */
 export function preparationRecovery(system: Pick<SystemStatePayload, 'readiness' | 'processing_mode' | 'detail'> | null) {
-  return (system?.readiness !== 'unavailable' ? null : system.detail === 'projection_damaged' ? 'restart'
+  return (system?.readiness !== 'unavailable' ? null
     : system.processing_mode === 'resyncing' ? 'repeats' : 'none') satisfies Recovery | null;
 }
 

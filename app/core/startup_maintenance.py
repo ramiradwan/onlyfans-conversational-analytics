@@ -18,7 +18,7 @@ from dotenv import dotenv_values
 
 from app.core.runtime_paths import runtime_data_directory
 from app.persistence.managed_recovery import is_set_aside_store
-from app.persistence.migrations import InstallationMigrationLock, MigrationLockError
+from app.persistence.migrations import InstallationMigrationLock, MigrationLockError, can_pass
 from app.persistence.private_files import PrivateFileSecurityError, private_file_identity, reject_path_aliases
 from app.security.local_data_key import MASTER_KEY_FILENAME, LocalDataKeyError, database_key
 
@@ -36,6 +36,11 @@ _lease_guard = threading.Lock()
 
 class StartupRefused(RuntimeError):
     """A bounded, nonsecret recovery reason before the application graph."""
+
+    def __init__(self, reason: str, *, needs: int = 0):
+        super().__init__(reason)
+        # The free bytes that the start needs on the drive of the saved data.
+        self.needs = needs
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +131,9 @@ def inspect_retained_state(root: Path) -> RetainedState:
             raise StartupRefused("retained_root_unrecognized")
         return RetainedState(root, "fresh", ())
     except (OSError, ValueError, PrivateFileSecurityError, LocalDataKeyError) as error:
-        raise StartupRefused("retained_state_unavailable") from error
+        if can_pass(error):
+            raise StartupRefused("retained_state_unavailable") from error
+        raise StartupRefused("retained_state_unreadable") from error
 
 
 def acquire_runtime_ownership(data_directory: str | Path | None = None) -> RetainedState:
@@ -179,13 +186,57 @@ def _analytics_runner(database, **options):
     return _AnalyticsMigrationRunner(database, contributions=contributions, **options)
 
 
+def _installed_release() -> tuple[str, dict | None]:
+    if not getattr(sys, "frozen", False):
+        return "source-catalog/v1", None
+    from app.core.desktop_release import DesktopReleaseError, current_desktop_release
+    release_coordinate = None
+    try:
+        from app.persistence.private_files import file_sha256
+        release = current_desktop_release()
+        release_id = (json.dumps(asdict(release), sort_keys=True, separators=(",", ":"))
+                      if release is not None else "legacy-binary:" + file_sha256(sys.executable))
+        if release is not None:
+            identity = {"name": release.identity.name, "publisher": release.identity.publisher,
+                        "architecture": release.identity.architecture}
+            release_coordinate = {"kind": "package", "version": release.identity.version,
+                "identity": {**identity, "purpose": release.purpose,
+                    "application_id": release.application_id, "update_owner": release.update_owner,
+                    "app_installer_uri": release.app_installer_uri}}
+        else:
+            # Ordinary Inno/common-stage releases have a build-owned
+            # version manifest. Missing evidence retains strict V1-style
+            # exact-target recovery rather than inventing provenance.
+            manifest = Path(sys.executable).parent / "release-manifest.json"
+            if manifest.exists():
+                if not manifest.is_file() or manifest.stat().st_size > 65536:
+                    raise ValueError("release manifest invalid")
+                def unique(pairs):
+                    value = {}
+                    for key, item in pairs:
+                        if key in value:
+                            raise ValueError("release manifest invalid")
+                        value[key] = item
+                    return value
+                value = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
+                if (not isinstance(value, dict) or value.get("schema") != "ofca-release-manifest/v1"
+                        or value.get("architecture") != "x64"):
+                    raise ValueError("release manifest invalid")
+                release_coordinate = {"kind": "legacy", "version": value.get("version"),
+                                      "identity": {"product": "brain-bridge/v1"}}
+    except (ValueError, DesktopReleaseError) as error:
+        raise StartupRefused("release_files_invalid") from error
+    return release_id, release_coordinate
+
+
 def admit_retained_schemas(state: RetainedState, *,
                           should_cancel: Callable[[], bool] = lambda: False,
                           on_phase: Callable[[str], None] = lambda _: None,
                           deferred_checks: dict[str, RetainedHistoryCheck] | None = None) -> None:
     """Complete coordinated maintenance before a migrating constructor."""
     from app.persistence.database import SQLiteConfigurationError
-    from app.persistence.migrations import CanonicalMigrationRunner, MigrationError, MigrationCancelled
+    from app.persistence.migrations import (
+        CanonicalMigrationRunner, MigrationCancelled, MigrationError, NewerSchemaError)
     from app.persistence import sqlite_api as sqlite3
     from app.persistence.upgrade_lifecycle import UpgradeStore, maintain_existing_stores, UpgradeRecoveryRequired
 
@@ -198,42 +249,7 @@ def admit_retained_schemas(state: RetainedState, *,
                      _analytics_runner),
     )
     try:
-        release_id = "source-catalog/v1"
-        release_coordinate = None
-        if getattr(sys, "frozen", False):
-            from app.core.desktop_release import current_desktop_release
-            from app.persistence.private_files import file_sha256
-            release = current_desktop_release()
-            release_id = (json.dumps(asdict(release), sort_keys=True, separators=(",", ":"))
-                          if release is not None else "legacy-binary:" + file_sha256(sys.executable))
-            if release is not None:
-                identity = {"name": release.identity.name, "publisher": release.identity.publisher,
-                            "architecture": release.identity.architecture}
-                release_coordinate = {"kind": "package", "version": release.identity.version,
-                    "identity": {**identity, "purpose": release.purpose,
-                        "application_id": release.application_id, "update_owner": release.update_owner,
-                        "app_installer_uri": release.app_installer_uri}}
-            else:
-                # Ordinary Inno/common-stage releases have a build-owned
-                # version manifest. Missing evidence retains strict V1-style
-                # exact-target recovery rather than inventing provenance.
-                manifest = Path(sys.executable).parent / "release-manifest.json"
-                if manifest.exists():
-                    if not manifest.is_file() or manifest.stat().st_size > 65536:
-                        raise ValueError("release manifest invalid")
-                    def unique(pairs):
-                        value = {}
-                        for key, item in pairs:
-                            if key in value:
-                                raise ValueError("release manifest invalid")
-                            value[key] = item
-                        return value
-                    value = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
-                    if (not isinstance(value, dict) or value.get("schema") != "ofca-release-manifest/v1"
-                            or value.get("architecture") != "x64"):
-                        raise ValueError("release manifest invalid")
-                    release_coordinate = {"kind": "legacy", "version": value.get("version"),
-                                          "identity": {"product": "brain-bridge/v1"}}
+        release_id, release_coordinate = _installed_release()
         with _lease_guard:
             writer_lock = _held_lease
         if writer_lock is not None and writer_lock.path != state.root / WRITER_LOCK_FILENAME:
@@ -248,9 +264,13 @@ def admit_retained_schemas(state: RetainedState, *,
     except MigrationCancelled:
         raise StartupRefused("startup_cancelled") from None
     except UpgradeRecoveryRequired as error:
-        raise StartupRefused(str(error)) from None
+        raise StartupRefused(str(error), needs=error.needs) from None
+    except NewerSchemaError:
+        raise StartupRefused("saved_data_newer") from None
     except (OSError, ValueError, MigrationError, SQLiteConfigurationError,
-            sqlite3.DatabaseError, PrivateFileSecurityError, LocalDataKeyError):
+            sqlite3.DatabaseError, PrivateFileSecurityError, LocalDataKeyError) as error:
         # Ledger names and database error details are untrusted retained data.
         # The process boundary reports only the closed recovery reason.
+        if can_pass(error):
+            raise StartupRefused("saved_data_unavailable") from None
         raise StartupRefused("retained_schema_incompatible") from None

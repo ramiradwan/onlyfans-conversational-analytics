@@ -22,7 +22,7 @@ A page has no other source for these states. It asks for them over HTTP neither 
 
 A page that advertises `bridge.heartbeat` learns in `bridge.session` at which interval the program sends an empty `bridge.heartbeat`. No check, read or waiting state holds a heartbeat back, only the connection itself can, so a slow answer doesn't look like a lost connection. The page counts any message as a sign of life. After three intervals without one it says that it is reconnecting, keeps what is on the screen and tries a new connection. A list, a state or a checkpoint that comes late never ends a connection. When the program stops serving a page, it also closes the connection, and gives up after two seconds if that isn't possible. The close code 1012 means that the program stops, and the page then empties itself.
 
-`retrying` beside an `unavailable` analysis state says that the program tries again by itself. A refused read says the same with `Retry-After`. Without it, only a restart of the program can help.
+The program tries an `unavailable` analysis again by itself. A refused read says with `Retry-After` when to ask again.
 
 After a deletion or expiry commits, the Summary can answer from current analysis rows even while the saved report waits for cleanup. If the rows lag, the read still waits at most one second. A page that had to wait for a new marker receives it when the rows catch up. The saved report keeps its separate readiness check.
 

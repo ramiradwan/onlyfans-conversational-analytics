@@ -94,13 +94,14 @@ def test_startup_refusal_diagnostics_do_not_include_unbounded_exception_material
     assert capsys.readouterr().err == "startup_refused\n"
 
 
-def test_unexpected_startup_errors_are_not_reclassified_as_retained_state(monkeypatch):
+def test_an_unexpected_error_ends_the_process_without_a_dialog(monkeypatch, capsys):
+    """A windowed frozen process shows an error that leaves it in a dialog, and ends only once that is closed."""
     monkeypatch.setattr(packaged_entry, "hold_running_application_mutex", lambda: True)
     def failed():
         raise RuntimeError("synthetic unexpected startup failure")
     monkeypatch.setattr(packaged_entry, "run_brain", failed)
-    with pytest.raises(RuntimeError, match="synthetic unexpected startup failure"):
-        packaged_entry.main(("--brain",))
+    assert packaged_entry.main(("--brain",)) == 1
+    assert "synthetic unexpected startup failure" in capsys.readouterr().err
 # Every Settings field name, uppercased: the environment surface cleared from
 # the child process below.
 _SETTINGS_ENVIRONMENT_NAMES = {name.upper() for name in Settings.model_fields}

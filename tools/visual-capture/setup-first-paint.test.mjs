@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,28 @@ const supportChannels = [
   ['tiktok', 'TikTok', 'https://video.example.com/setup'],
 ];
 const supportProjection = Object.fromEntries(supportChannels.map(([key, , address]) => [key, address]));
+
+const entries = ['2027-01-02T07:41:03Z 1.0.13.0 app child_stopped exit_1 - x1 77aa0102',
+  '2027-01-02T08:01:22Z 1.0.13.0 inbox inbox_damaged ProjectionDamaged app.transport.manager:1158 x2 4f2a9c01'];
+const failed = (page, code, more = {}) => ({ version: '1.0.13.0', entries,
+  failure: { page, code, time: '2027-01-02T08:01:22Z', ref: '4f2a9c01', newest: 'unknown', ...more } });
+// Each page of a failure, and the words that stand on it. `help` is on the page where nothing else is left to do.
+const failurePages = [
+  { name: 'start', details: failed('start', 'listener_unavailable'), help: true, title: 'Conversation Analytics can’t start' },
+  { name: 'stops', details: failed('stops', 'child_stopped'), help: true, title: 'Conversation Analytics keeps stopping' },
+  { name: 'program', details: failed('program', 'port_taken', { program: 'Sample Development Server for Windows' }),
+    title: 'Close Sample Development Server for Windows to open Conversation Analytics', line: 'They can’t run at the same time.' },
+  { name: 'account', details: failed('account', 'port_taken_other_account'),
+    title: 'The app is already open in another Windows account', line: 'Restart this PC to close it there.' },
+  { name: 'newer', details: failed('newer', 'saved_data_newer', { newest: 'address' }), title: 'Your saved data needs a newer version of the app',
+    line: 'Download it, then open the file.', button: 'Get the newest version', action: 'newest_version' },
+  { name: 'newer-store', details: failed('newer', 'saved_data_newer', { newest: 'store' }), title: 'Your saved data needs a newer version of the app',
+    line: 'Look for an update in the Microsoft Store.' },
+  { name: 'newer-unknown', details: failed('newer', 'saved_data_newer'), title: 'Your saved data needs a newer version of the app' },
+  { name: 'saved', details: failed('saved', 'messages_unreadable'), help: true, title: 'Your saved data can’t be opened' },
+  { name: 'room', details: failed('room', 'upgrade_space_insufficient', { size: '3 GB', drive: 'D' }),
+    title: 'Free up 3 GB on drive D to open Conversation Analytics', button: 'Open Windows settings', action: 'storage_settings' },
+];
 
 async function supportGeometry(page, title, body, status) {
   return page.evaluate(({ title, body, status }) => {
@@ -31,12 +53,12 @@ async function supportGeometry(page, title, body, status) {
   }, { title, body, status });
 }
 
-test('retained data recovery and terminal support fit the title column with native Close', async () => {
+test('failure pages and terminal support fit the title column with native Close', async () => {
   const desktop = new URL('../../desktop/', import.meta.url);
   const source = await readFile(new URL('startup-help.js', desktop), 'utf8');
   const windowFrame = await readFile(new URL('window-frame.js', desktop), 'utf8');
   const shell = Object.fromEntries(await Promise.all([
-    'index.html', 'data-recovery.html', 'unavailable.html', 'shell.css', 'start-line.js',
+    'index.html', 'unavailable.html', 'failure.js', 'shell.css', 'start-line.js',
     'onboarding-theme.css', 'inter-latin-opsz-normal.woff2',
   ].map(async name => ['/' + name, {
     body: await readFile(new URL('shell/' + name, desktop)),
@@ -46,11 +68,10 @@ test('retained data recovery and terminal support fit the title column with nati
   const fixtures = await onboardingStaticFixtures();
   const screenshotDirectory = process.env.OFCA_TERMINAL_HELP_SCREENSHOTS;
   if (screenshotDirectory) await mkdir(screenshotDirectory, { recursive: true });
-  const recoveryMeasurements = [];
   const browser = await chromium.launch();
   const routes = [
-    { name: 'native-data-recovery', path: '/data-recovery.html', origin: 'http://tauri.localhost', shell: true },
-    { name: 'native-unavailable', path: '/unavailable.html', origin: 'http://tauri.localhost', shell: true },
+    ...failurePages.map(page => ({ ...page, name: `native-${page.name}`, path: '/unavailable.html',
+      origin: 'http://tauri.localhost', shell: true, everySize: ['start', 'program', 'room'].includes(page.name) })),
     { ...fixtures.find(f => f.surface === 'desktop-onboarding'), path: '/onboarding/index.html',
       name: 'desktop-unavailable', origin: 'http://setup-fixture.test', state: { snapshot: null, connected: false, error: 'invalid_snapshot' } },
     ...['invariant_failed', 'authorization_refused'].map(recovery => ({
@@ -65,19 +86,24 @@ test('retained data recovery and terminal support fit the title column with nati
         try {
           for (const route of routes) {
             if (!route.shell && (width === 640 || (width === 1440 && scale === 2))) continue;
+            // The other pages have the same parts as these. They are measured in the smallest window and the narrowest one.
+            if (route.shell && !route.everySize && width !== 640 && !(width === 320 && scale === 2)) continue;
             const browserTask = route.surface === 'browser-task';
             const anchors = [];
             for (const configured of [false, true]) {
-              const showHelp = configured && !browserTask;
+              const showHelp = configured && !browserTask && (!route.shell || Boolean(route.help));
+              const helpInBar = configured && route.shell && !route.help;
+              // The window is at least 640 px wide. The bar with help has no room at 320 px with text twice as large.
+              if (helpInBar && width === 320 && scale === 2) continue;
               const page = await context.newPage();
               const otherRequests = [];
-              await page.addInitScript(({ size, state, native }) => {
+              await page.addInitScript(({ size, state, native, details }) => {
                 if (native) {
                   window.nativeCalls = [];
                   window.nativeShifts = [];
                   window.__TAURI__ = { core: { invoke: async (command, args) => {
                     window.nativeCalls.push([command, args.action]);
-                    return false;
+                    return args.action === 'details' ? details : false;
                   } } };
                   new PerformanceObserver(list => {
                     window.nativeShifts.push(...list.getEntries().filter(entry => !entry.hadRecentInput && entry.value > 0));
@@ -96,10 +122,11 @@ test('retained data recovery and terminal support fit the title column with nati
                 }
                 window.__staticSurfaceFixture = state;
                 document.addEventListener('DOMContentLoaded', () => { document.documentElement.style.fontSize = size + 'px'; });
-              }, { size: scale * 16, state: route.state ?? null, native: route.shell ?? false });
+              }, { size: scale * 16, state: route.state ?? null, native: route.shell ?? false, details: route.details ?? null });
               if (route.shell) {
                 await page.addInitScript({ content: windowFrame });
-                await page.addInitScript({ content: `(${source})(${JSON.stringify(configured ? supportProjection : {})});` });
+                // Without a channel the host adds no script.
+                if (configured) await page.addInitScript({ content: `(${source})(${JSON.stringify(supportProjection)});` });
               }
               await page.route('**/*', request => {
                 const url = new URL(request.request().url());
@@ -129,25 +156,32 @@ test('retained data recovery and terminal support fit the title column with nati
                 const arriving = document.getAnimations().filter(animation => Number.isFinite(animation.effect.getComputedTiming().endTime));
                 await Promise.all(arriving.map(animation => animation.finished));
               });
-              const help = page.locator('[data-support-help]');
-              assert.equal(await help.count(), Number(showHelp), route.path);
+              if (route.shell) await page.locator('.startup-card').waitFor();
+              const help = page.locator('[data-support-help]').filter({ visible: true });
+              assert.equal(await help.count(), Number(showHelp), route.name);
               if (showHelp) {
                 assert.equal(await help.locator('h2').textContent(), 'Get help');
                 assert.deepEqual(await help.getByRole('listitem').allTextContents(),
-                  supportChannels.map(([, label, address]) => label + ' ' + address));
-                assert.equal(await help.locator('a, button, input').count(), 0);
+                  supportChannels.map(([, label, address]) => route.shell ? label : label + ' ' + address));
+                assert.equal(await help.locator('a, button, input').count(), route.shell ? 3 : 0);
+                if (route.shell) assert.equal(await help.locator('p').textContent(), 'Copy the details into your message.');
                 assert.deepEqual(await help.evaluate(element => {
                   const title = document.querySelector('h1').getBoundingClientRect();
                   const heading = element.querySelector('h2');
+                  const rows = [...element.querySelectorAll('li')].map(node => node.getBoundingClientRect());
+                  const first = rows.filter((row, index) => row.top !== rows[index - 1]?.top);
                   return {
+                    rows: first.length,
                     weight: getComputedStyle(heading).fontWeight,
                     markers: getComputedStyle(element.querySelector('ul')).listStyleType,
-                    offsets: [heading, ...element.querySelectorAll('li')].map(node => node.getBoundingClientRect().left - title.left),
+                    offsets: [heading.getBoundingClientRect(), ...first].map(rect => rect.left - title.left).filter(Boolean),
                     selection: [...element.querySelectorAll('li span')].map(node => getComputedStyle(node).userSelect),
                   };
-                }), { weight: '600', markers: 'none', offsets: [0, 0, 0, 0], selection: ['text', 'text', 'text'] }, route.name);
+                }), { weight: '600', markers: 'none', offsets: [], selection: route.shell ? [] : ['text', 'text', 'text'],
+                  // The links stand in one row in every window that the app can have.
+                  rows: !route.shell ? 3 : width >= 640 ? 1 : width === 390 ? scale : scale + 1 }, `${route.name} ${width} ${scale}`);
               }
-              const position = await supportGeometry(page, 'h1', route.shell ? '.startup-card > p' : '#task-description',
+              const position = await supportGeometry(page, 'h1', route.shell ? '#failure-line' : '#task-description',
                 route.surface === 'browser-task' ? '#task-message' : '#task-status');
               if (browserTask) {
                 const actionSlot = page.locator('.task-actions-slot > [data-region-content]');
@@ -162,11 +196,17 @@ test('retained data recovery and terminal support fit the title column with nati
               }
               assert.equal(position.overflow, 0, route.path);
               if (width === 1440 && scale === 1) {
-                assert.equal(position.title.lines, 1);
+                assert.equal(position.title.lines, route.name === 'native-program' ? 2 : 1, route.name);
                 assert.ok((position.body?.lines ?? 0) <= 2, route.path);
                 assert.ok((position.status?.lines ?? 0) <= 1, route.path);
               }
               if (route.shell) {
+                assert.equal(await page.locator('h1').textContent(), route.title);
+                assert.equal(await page.locator('#failure-line').textContent(), route.line ?? '');
+                assert.deepEqual(await page.locator('main button:visible').allTextContents(),
+                  [route.button, ...(showHelp ? supportChannels.map(([, label]) => label) : []), 'Show detailsHide details', 'CopyCopied'].filter(Boolean));
+                // Help stands once: on the page or in the bar of the window.
+                assert.equal(await page.getByRole('button', { name: 'Get help', exact: true }).count(), Number(helpInBar), route.name);
                 await page.waitForFunction(() => window.firstNativeFrame !== undefined);
                 assert.deepEqual(await page.evaluate(() => window.firstNativeFrame),
                   ['Minimize', 'Maximize', 'Close window'], route.path);
@@ -178,11 +218,13 @@ test('retained data recovery and terminal support fit the title column with nati
                 const close = page.getByRole('button', { name: 'Close window', exact: true });
                 const { x, y, width: targetWidth, height: targetHeight } = await close.boundingBox();
                 assert.deepEqual([targetWidth, targetHeight], [44, 40]);
-                assert.equal(x + targetWidth, width - (width <= 600 ? 8 : 24));
+                assert.equal(x + targetWidth, position.header.right - (width <= 600 ? 8 : 24));
                 assert.equal(y, (position.header.height - targetHeight - 1) / 2);
-                if (scale === 1 || width <= 600) assert.equal(position.header.height, 72);
+                if (scale === 1 || (width <= 600 && !helpInBar)) assert.equal(position.header.height, 72);
                 assert.equal(await page.evaluate(() => document.fonts.check('16px "Inter Variable"')), true);
-                assert.deepEqual(await page.evaluate(() => window.nativeCalls.filter(([, action]) => action !== 'state')), []);
+                assert.deepEqual(await page.evaluate(() => window.nativeCalls.filter(([, action]) => action !== 'state')),
+                  [['desktop_window', 'details']]);
+                if (helpInBar) await page.keyboard.press('Tab');
                 for (const name of ['Minimize', 'Maximize', 'Close window']) {
                   await page.keyboard.press('Tab');
                   assert.equal(await page.getByRole('button', { name, exact: true }).evaluate(button =>
@@ -190,7 +232,7 @@ test('retained data recovery and terminal support fit the title column with nati
                 }
                 await page.keyboard.press('Enter');
                 assert.deepEqual(await page.evaluate(() => window.nativeCalls.filter(([, action]) => action !== 'state')),
-                  [['desktop_window', 'close']]);
+                  [['desktop_window', 'details'], ['desktop_window', 'close']]);
                 assert.equal(page.url(), route.origin + route.path);
                 assert.equal(context.pages().length, 1);
               }
@@ -210,15 +252,8 @@ test('retained data recovery and terminal support fit the title column with nati
                   }
                 }
               }
-              if (route.path === '/data-recovery.html') {
-                recoveryMeasurements.push({
-                  colorScheme, width, scale, configured, ...position, help: configured ? await help.boundingBox() : null,
-                  close: await page.getByRole('button', { name: 'Close window', exact: true }).boundingBox(),
-                });
-              }
-              if (screenshotDirectory && (configured || route.path === '/data-recovery.html')) {
-                const suffix = configured ? '' : '-no-help';
-                await page.screenshot({ path: join(screenshotDirectory, `${route.name}-${colorScheme}-${width}-${scale}x${suffix}.png`), fullPage: true });
+              if (screenshotDirectory && configured) {
+                await page.screenshot({ path: join(screenshotDirectory, `${route.name}-${colorScheme}-${width}-${scale}x.png`), fullPage: true });
               }
               if (route.shell && configured && width === 1440) {
                 await page.goto(route.origin + route.path + '?unsupported=1');
@@ -231,41 +266,137 @@ test('retained data recovery and terminal support fit the title column with nati
               anchors.push(position);
               await page.close();
             }
-            assert.deepEqual(anchors[1], anchors[0], route.path);
+            // Help in the bar of the window can make the header higher with large text.
+            if (!route.shell || route.help) assert.deepEqual(anchors[1], anchors[0], route.name);
           }
         } finally { await context.close(); }
       }
     }
   } finally { await browser.close(); }
-  if (screenshotDirectory) {
-    await writeFile(join(screenshotDirectory, 'recovery-measurements.json'), JSON.stringify(recoveryMeasurements, null, 2) + '\n');
-  }
+});
+
+test('the details of a failure open in place, and a press passes on only a name that the host knows', async () => {
+  const desktop = new URL('../../desktop/', import.meta.url);
+  const config = JSON.parse(await readFile(new URL('src-tauri/tauri.conf.json', desktop), 'utf8'));
+  const [source, windowFrame] = await Promise.all(['startup-help.js', 'window-frame.js'].map(name => readFile(new URL(name, desktop), 'utf8')));
+  const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.woff2': 'font/woff2' };
+  const browser = await chromium.launch();
+  try {
+    for (const route of failurePages) {
+      const context = await browser.newContext({ viewport: { width: 640, height: 480 }, timezoneId: 'UTC' });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+      page.on('pageerror', error => errors.push(String(error)));
+      await page.addInitScript(details => {
+        window.nativeCalls = [];
+        window.copied = [];
+        window.failureDetails = details;
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => {
+          if (window.clipboardRefuses) throw new DOMException('Denied', 'NotAllowedError');
+          window.copied.push(text);
+        } } });
+        window.__TAURI__ = { core: { invoke: async (command, args) => {
+          window.nativeCalls.push([command, args]);
+          return args.action === 'details' ? window.failureDetails : false;
+        } } };
+      }, route.details);
+      await page.addInitScript({ content: windowFrame });
+      await page.addInitScript({ content: `(${source})(${JSON.stringify(supportProjection)});` });
+      await page.route('http://tauri.localhost/**', async request => {
+        const name = new URL(request.request().url()).pathname.slice(1);
+        await request.fulfill({ contentType: types[extname(name)], body: await readFile(new URL('shell/' + name, desktop)),
+          headers: { 'content-security-policy': config.app.security.csp } });
+      });
+      await page.goto('http://tauri.localhost/unavailable.html');
+      await page.locator('.startup-card').waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      const places = () => page.evaluate(() => [...document.querySelectorAll('.spot-tile, h1, #failure-line, .failure-actions, [data-support-help], [data-support], #details-toggle, #details-copy')]
+        .filter(node => node.checkVisibility())
+        .map(node => { const { x, y, width, height } = node.getBoundingClientRect(); return [x, y + scrollY, width, height].join(); }));
+      const before = await places();
+      const text = page.locator('#details-text');
+      const copyDetails = page.getByRole('button', { name: 'Copy', exact: true });
+      assert.equal(await text.isVisible(), false);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight), true, `${route.name}: the closed page fits the smallest window`);
+      // The details can be copied before they are open. Without the clipboard they open, ready to be copied by hand.
+      await page.evaluate(() => { window.clipboardRefuses = true; });
+      await copyDetails.click();
+      assert.equal(await text.isVisible(), true);
+      assert.match(await page.evaluate(() => getSelection().toString()), new RegExp(route.details.failure.code));
+      await page.evaluate(() => { window.clipboardRefuses = false; getSelection().removeAllRanges(); });
+      await page.getByRole('button', { name: 'Hide details' }).click();
+      await copyDetails.click();
+      assert.equal(await text.isVisible(), false);
+      assert.deepEqual(await places(), before);
+      await page.getByRole('button', { name: 'Show details' }).click();
+      assert.deepEqual(await places(), before, `${route.name}: nothing moves when the details open`);
+      // The words of the button fill it, so it never looks like an empty field.
+      assert.ok(await page.locator('#details-toggle').evaluate(button => {
+        const range = document.createRange();
+        range.selectNodeContents(button.querySelector('span:last-child'));
+        const word = range.getBoundingClientRect(), box = button.getBoundingClientRect();
+        return Math.abs((box.right - word.right) - (word.left - box.left)) < 8;
+      }), route.name);
+      // The bar of the window stays when the page is scrolled to its end.
+      assert.equal(await page.evaluate(() => {
+        scrollTo(0, document.documentElement.scrollHeight);
+        const bar = document.querySelector('.setup-header').getBoundingClientRect();
+        const end = document.querySelector('.startup-card').getBoundingClientRect().bottom;
+        const close = document.elementFromPoint(innerWidth - 40, 36)?.localName;
+        scrollTo(0, 0);
+        return [bar.top, end <= innerHeight, close].join();
+      }), '0,true,desktop-window-controls');
+      assert.equal(await page.locator('#details-code').textContent(), `${route.details.failure.code} · 2 Jan, 08:01 · version 1.0.13.0`);
+      assert.equal(await page.locator('#details-entries').textContent(), entries.join('\n'));
+      assert.equal(await page.locator('#details-status').textContent(), 'Copied');
+      const copied = (await page.evaluate(() => window.copied.join('\n\n'))).split('\n');
+      assert.deepEqual(copied.filter(line => !line.startsWith('Copied: ')), [`Conversation Analytics: ${route.details.failure.code}`,
+        'Since: 2027-01-02 08:01 UTC', 'Version: 1.0.13.0', 'Last entries:', ...entries]);
+      await page.getByRole('button', { name: 'Hide details' }).click();
+      assert.deepEqual(await places(), before);
+      assert.equal(await text.isVisible(), false);
+      const pressed = async button => {
+        await page.evaluate(() => { window.nativeCalls.length = 0; });
+        await button.click();
+        return page.evaluate(() => window.nativeCalls);
+      };
+      if (route.button) {
+        assert.deepEqual(await pressed(page.getByRole('button', { name: route.button })), [['desktop_window', { action: route.action }]]);
+      }
+      if (route.help) for (const [key, label] of supportChannels) {
+        assert.deepEqual(await pressed(page.getByRole('link', { name: label })), [['desktop_window', { action: `support_${key}` }]]);
+      }
+      // The host names what it found later on the same page, without loading it again.
+      await page.evaluate(next => { window.failureDetails = next; window.dispatchEvent(new Event('desktop-failure')); }, failurePages[0].details);
+      await page.getByRole('heading', { name: failurePages[0].title }).waitFor();
+      assert.equal(await page.locator('#failure-action').isVisible(), false);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+  } finally { await browser.close(); }
 });
 
 test('native startup documents expose settled copy and preserve native semantics', async () => {
   const root = new URL('../../desktop/shell/', import.meta.url);
   const files = await Promise.all([
-    'index.html', 'unavailable.html', 'data-recovery.html', 'shell.css', 'onboarding-theme.css'
+    'index.html', 'unavailable.html', 'shell.css', 'onboarding-theme.css'
   ].map(async name => [name, await readFile(new URL(name, root), 'utf8')])).then(entries => Object.fromEntries(entries));
   const waiting = files['index.html'];
   const unavailable = files['unavailable.html'];
-  const recovery = files['data-recovery.html'];
   const css = files['shell.css'];
   const theme = files['onboarding-theme.css'];
   assert.match(waiting, /<h1 id="startup-title">Opening Conversation Analytics<\/h1>/);
-  assert.match(waiting, /role="status"[^>]*>Getting things ready on this computer…<\/p>/);
-  assert.match(unavailable, /<h1>Conversation Analytics can’t start right now<\/h1>/);
-  assert.doesNotMatch(unavailable, /<p>|system tray|open it again/);
-  assert.match(recovery, /<h1>Can’t open your saved data<\/h1>/);
-  assert.match(recovery, /role="alert"/);
-  assert.deepEqual([...recovery.matchAll(/<p>(.*?)<\/p>/g)].map(match => match[1]),
-    ['The app stopped to protect your saved data.']);
-  for (const html of [waiting, unavailable, recovery]) {
+  // The line is empty until a step takes longer, and keeps its height.
+  assert.match(waiting, /role="status"[^>]*><\/p>/);
+  // The page has no words of its own, so none can show before the host has said which failure it is.
+  assert.match(unavailable, /role="alert"><h1 id="failure-title"><\/h1><p id="failure-line"><\/p>/);
+  assert.match(unavailable, /<section class="startup-card"[^>]* hidden>/);
+  for (const html of [waiting, unavailable]) {
     assert.match(html, /class="setup-header"/);
     assert.match(html, /class="brand-mark"/);
     assert.match(html, /class="spot-tile"[^>]*aria-hidden="true"><svg[^>]+width="20"[^>]+height="20"/);
   }
-  assert.match(recovery, /StorageOutlined/);
   assert.match(waiting, /class="status-icon"[^>]*aria-hidden="true"><svg[^>]*class="si-pending"/);
   assert.match(css, /--dipsy-intent-surface-dominant-border/);
   assert.match(css, /--dipsy-intent-surface-dominant-elevation/);
@@ -286,7 +417,7 @@ test('native startup first paint uses local assets and fits narrow 2x viewports 
   const server = createServer(async (request, response) => {
     seen.push(request.url);
     const name = request.url?.slice(1) ?? '';
-    if (!['index.html', 'unavailable.html', 'data-recovery.html', 'shell.css', 'start-line.js', 'onboarding-theme.css', 'inter-latin-opsz-normal.woff2'].includes(name)) {
+    if (!['index.html', 'unavailable.html', 'failure.js', 'shell.css', 'start-line.js', 'onboarding-theme.css', 'inter-latin-opsz-normal.woff2'].includes(name)) {
       response.writeHead(404).end(); return;
     }
     response.setHeader('content-type', types[extname(name)]);
@@ -299,7 +430,10 @@ test('native startup first paint uses local assets and fits narrow 2x viewports 
     for (const scheme of ['light', 'dark']) {
       const context = await browser.newContext({ colorScheme: scheme, viewport: { width: 320, height: 640 }, deviceScaleFactor: 2 });
       const page = await context.newPage();
-      await page.addInitScript(() => customElements.define('desktop-window-controls', class extends HTMLElement {}));
+      await page.addInitScript(details => {
+        customElements.define('desktop-window-controls', class extends HTMLElement {});
+        window.__TAURI__ = { core: { invoke: async () => details } };
+      }, failurePages[0].details);
       const errors = [];
       page.on('request', request => { if (new URL(request.url()).origin !== `http://127.0.0.1:${address.port}`) errors.push('external request'); });
       await page.goto(`http://127.0.0.1:${address.port}/index.html`, { waitUntil: 'networkidle' });
@@ -325,7 +459,7 @@ test('native startup first paint uses local assets and fits narrow 2x viewports 
       assert.ok(metrics.overflow <= 1, `${scheme} 320px overflow: ${metrics.overflow}`);
       assert.ok(metrics.font, 'local Inter font must load');
       assert.ok(metrics.bg && metrics.text && metrics.heading > 0);
-      assert.equal(metrics.role, 'Getting things ready on this computer…');
+      assert.equal(metrics.role, '');
       assert.equal(metrics.headerHeight, 72);
       assert.equal(metrics.tile, 40);
       assert.equal(metrics.statusColor, metrics.ink);
@@ -347,7 +481,7 @@ test('native startup first paint uses local assets and fits narrow 2x viewports 
       assert.equal(zoomed.header, 32);
       assert.ok(zoomed.overflow <= 1, `320px 2x text overflow: ${zoomed.overflow}`);
       assert.deepEqual(errors, []);
-      for (const path of ['index.html', 'unavailable.html', 'data-recovery.html']) {
+      for (const path of ['index.html', 'unavailable.html']) {
         await page.setViewportSize({ width: 320, height: 640 });
         await page.goto(`http://127.0.0.1:${address.port}/${path}`, { waitUntil: 'networkidle' });
         await page.addStyleTag({ content: 'html { font-size: 32px !important; }' });
@@ -378,7 +512,8 @@ test('the waiting window names a longer step in place and says nothing extra for
   const root = new URL('../../desktop/shell/', import.meta.url);
   const config = JSON.parse(await readFile(new URL('../../desktop/src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
   const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.woff2': 'font/woff2' };
-  const general = 'Getting things ready on this computer…';
+  // The line is empty until a step takes longer.
+  const general = '';
   const screenshots = process.env.OFCA_START_LINE_SCREENSHOTS;
   if (screenshots) await mkdir(screenshots, { recursive: true });
   const browser = await chromium.launch();
@@ -406,9 +541,9 @@ test('the waiting window names a longer step in place and says nothing extra for
         const box = () => page.evaluate(() => {
           const range = document.createRange();
           range.selectNodeContents(document.querySelector('.status-line [role="status"]'));
-          return { rows: new Set([...range.getClientRects()].map(rect => rect.top)).size,
-            boxes: ['.startup-card', '.status-line', '.status-icon', 'h1']
-              .map(selector => JSON.stringify(document.querySelector(selector).getBoundingClientRect())) };
+          const rows = new Set([...range.getClientRects()].map(rect => rect.top)).size;
+          return { short: rows <= 1, boxes: ['.startup-card', '.status-line', '.status-icon', 'h1']
+            .map(selector => JSON.stringify(document.querySelector(selector).getBoundingClientRect())) };
         });
         // The host's own script (`Host::start_phase_script`), which checks its document for itself.
         const report = (phase, updated = false) => page.evaluate(
@@ -416,7 +551,7 @@ test('the waiting window names a longer step in place and says nothing extra for
           + `window.dispatchEvent(new CustomEvent('desktop-start-phase',{detail:{phase:'${phase}',updated:${updated}}}))`);
         const said = [];
         const still = await box();
-        assert.equal(still.rows, 1);
+        assert.ok(still.short);
         const shot = async name => {
           said.push(await line.textContent());
           assert.deepEqual(await box(), still, `${name}: one row, and nothing moves when the line changes`);
@@ -581,7 +716,8 @@ test('native onboarding primitives render under the shell CSP', async () => {
         assert.deepEqual(sizes.secondaryInk, Array(5).fill(sizes.secondary));
         assert.equal(sizes.copy, sizes.primary);
         assert.ok(Math.abs(sizes.firstLineDelta) < 0.1);
-        assert.equal(sizes.overflow, 0);
+        // The room of the scrollbar is on both sides.
+        assert.ok(sizes.overflow <= 0);
       } finally {
         await page.close();
       }

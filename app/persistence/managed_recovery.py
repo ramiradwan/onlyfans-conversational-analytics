@@ -60,6 +60,15 @@ def migration_backups_dir(root: Path, filename: str) -> Path:
     return root / ("projection-backups" if filename == "projections.sqlite3" else "backups")
 
 
+def prune_replaced_migration_backups(backup: Path) -> None:
+    """Remove the earlier backups of the same store for the same migration step, also unfinished ones."""
+    step = _MIGRATION_BACKUP_TIME.sub("", backup.name)
+    _remove_plain_files(backup.parent, re.compile(
+        rf"(?!{re.escape(backup.name)}$){re.escape(step)}\."
+        r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}\.bak(?:\.tmp(?:-wal|-shm|-journal)?)?"
+    ))
+
+
 def prune_unfinished_migration_backups(directory: Path, store_name: str) -> None:
     """Remove a store's unpublished backups during exclusively owned startup."""
     pattern = re.compile(

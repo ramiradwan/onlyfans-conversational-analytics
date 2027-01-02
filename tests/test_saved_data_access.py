@@ -1,6 +1,7 @@
 """OFF-04. Prove the saved-data authority cannot mint a full-runtime session."""
 from datetime import timedelta
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -102,7 +103,10 @@ def test_saved_owner_can_view_export_delete_beyond_grace(workspace, monkeypatch)
     assert "attachment" in export.headers["content-disposition"]
     assert export.json()["messages"][0]["text"] == "OFF-04 synthetic archive item"
     assert "stored_version_kept" not in export.json()["messages"][0]
+    remove = Mock()
+    monkeypatch.setattr(saved_data.creator_vault.failure_report, "remove_record", remove)
     assert client.post(api + "/delete", headers=csrf).status_code == 200
+    remove.assert_called_once_with()
     assert client.post(api + "/export", headers=csrf).json()["messages"] == []
     monkeypatch.setattr(saved_data, "_sessions", SavedDataSessions())
     assert client.post(api + "/view", headers=csrf).status_code == 403

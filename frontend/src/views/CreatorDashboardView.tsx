@@ -16,7 +16,7 @@ import { ReportOverviewRow } from '../components/dashboard/ReportOverviewRow';
 import { MessageHistoryControls } from '../components/MessageHistoryControls';
 import { DashboardConnection, OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
-import { Missing, RestartAdvice, RestartExplained, useReadLight } from '../components/ui/Missing';
+import { Missing, useReadLight } from '../components/ui/Missing';
 import { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } from '../components/ui/OnboardingCard';
 import { ReadShape } from '../components/ui/ReadShape';
 import { RecentConversationsSkeleton } from '../components/ui/Skeletons';
@@ -493,7 +493,6 @@ export default function CreatorDashboardView({
         <Typography component="h1" variant="h4" data-dashboard-heading>Dashboard</Typography>
         <Box data-reserved-region="dashboard-connection" sx={{ position: 'relative' }} data-dashboard-section={`${showOverview}:${Boolean(startup)}`}>
           {startup && <StartupStatus message={startup} sx={startupPlace} />}
-          <RestartAdvice failure={missing} />
           {showOverview && <Box sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>{connectionSummary}</Box>}
         </Box>
         <Box data-reserved-region="dashboard-overview" data-dashboard-section={String(showOverview)}>
@@ -526,7 +525,7 @@ export default function CreatorDashboardView({
             status={<OnboardingStatus tone="pending">Checking your connection.</OnboardingStatus>} /></Box>
             : continuation && <Box data-region-content style={{ paddingBlockStart: 20 }}>{continuation}</Box>}
         </Box>
-        {showOverview && <Box sx={{ ...obscured, '&:empty': { display: 'none' } }}><RestartExplained.Provider value={missing?.recovery === 'restart'}><ReportOverviewRow /></RestartExplained.Provider></Box>}
+        {showOverview && <Box sx={{ ...obscured, '&:empty': { display: 'none' } }}><ReportOverviewRow /></Box>}
       </Stack>
     </Box>
   );

@@ -8,6 +8,15 @@ pub fn initialization_script(channels: &str) -> String {
     format!("({})({channels});", include_str!("../../startup-help.js"))
 }
 
+/// The configured address of one channel, chosen by its name.
+pub fn address(projection: &str, channel: &str) -> Option<String> {
+    let channels: serde_json::Value = serde_json::from_str(projection).ok()?;
+    channels[channel]
+        .as_str()
+        .filter(|address| address.starts_with("https://"))
+        .map(str::to_owned)
+}
+
 pub fn dialog_content(message: &str, projection: &str) -> String {
     let channels: serde_json::Value = serde_json::from_str(projection).expect("compiled support");
     let mut rows = [

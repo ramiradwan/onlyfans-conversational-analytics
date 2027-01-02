@@ -1,27 +1,34 @@
 channels => {
   if (window !== window.top) return;
-  const contactList = () => {
+  const contactList = (linked) => {
     const list = document.createElement('ul');
     for (const [key, name] of [['whatsapp', 'WhatsApp'], ['telegram', 'Telegram'], ['tiktok', 'TikTok']]) {
       if (!Object.hasOwn(channels, key) || !channels[key]) continue;
       const row = document.createElement('li');
-      const address = document.createElement('span');
-      address.textContent = channels[key];
-      row.append(name + ' ', address);
+      if (linked) {
+        // The page passes on the channel's name. The address is only there to be read.
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.setAttribute('role', 'link');
+        link.dataset.support = key;
+        link.title = channels[key];
+        link.textContent = name;
+        row.append(link);
+      } else {
+        const address = document.createElement('span');
+        address.textContent = channels[key];
+        row.append(name + ' ', address);
+      }
       list.append(row);
     }
     return list;
   };
-  const terminal = [
-    'http://tauri.localhost/data-recovery.html',
-    'http://tauri.localhost/unavailable.html',
-  ].includes(location.href);
-  if (!terminal) {
-    // Only a desktop-owned document has the native window controls.
-    if (!customElements.get('desktop-window-controls')) return;
+  // Only a desktop-owned document has the native window controls.
+  if (customElements.get('desktop-window-controls')) {
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(`
       :host { align-self: center; color: inherit; font: inherit; }
+      :host-context([data-help-on-page]) { display: none; }
       button { padding: .4em .65em; border: 0; border-radius: .35em; background: transparent;
         color: inherit; font: inherit; cursor: pointer; }
       button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
@@ -43,22 +50,20 @@ channels => {
             <h2 id="heading">Get help</h2>
             <button type="button" popovertarget="contacts" popovertargetaction="hide">Close</button>
           </section>`;
-        root.querySelector('h2').after(contactList());
+        root.querySelector('h2').after(contactList(false));
       }
     });
-    return;
   }
+  // The pages of a failure show the same contacts on the page where nothing else is left to do.
+  if (location.href !== 'http://tauri.localhost/unavailable.html') return;
   const render = () => {
-    const card = document.querySelector('.startup-card');
-    if (!card || card.querySelector('[data-support-help]')) return;
-    const list = contactList();
+    const list = contactList(true);
     if (!list.children.length) return;
-    const block = document.createElement('div');
-    block.dataset.supportHelp = '';
     const heading = document.createElement('h2');
     heading.textContent = 'Get help';
-    block.append(heading, list);
-    card.append(block);
+    const line = document.createElement('p');
+    line.textContent = 'Copy the details into your message.';
+    document.querySelector('[data-support-help]')?.replaceChildren(heading, line, list);
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', render, { once: true });
   else render();

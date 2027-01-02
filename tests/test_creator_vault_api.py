@@ -261,10 +261,9 @@ from time import monotonic, sleep
 from fastapi.testclient import TestClient
 from fastapi.responses import JSONResponse
 from starlette.testclient import WebSocketDenialResponse
-from app.analytics import runtime
-from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
 from app.api.security import AuthContext, local_session_token
+from app.core import repeats
 from app.core.config import settings
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.factory import create_canonical_repositories
@@ -276,9 +275,13 @@ repositories = create_canonical_repositories('sqlite', canonical_path=settings.c
                                              projection_path=settings.projection_database_path)
 failure = sys.argv[1]
 retirement = failure.startswith('retirement')
+if failure in ('bridge', 'analytics', 'pending_lookup', 'retirement_failure', 'retirement_compaction_failure'):
+    # The failure lasts until the test ends it.
+    repeats.QUIET_SECONDS, repeats.LONGEST_SECONDS = 0, .2
 migration_entered, migration_release = Event(), Event()
 compaction_entered, compaction_release = Event(), Event()
 retry_retirement = Event()
+compactions = 0
 follow_entered, follow_release = Event(), Event()
 if retirement:
     from dataclasses import replace
@@ -306,9 +309,11 @@ if retirement:
 
     def held_compaction(runner, db):
         assert db.execute('PRAGMA user_version').fetchone()[0] == 55
+        global compactions
+        compactions += 1
         compaction_entered.set()
         assert compaction_release.wait(15)
-        if failure == 'retirement_compaction_failure':
+        if failure == 'retirement_compaction_failure' and not retry_retirement.is_set():
             raise MigrationError('synthetic retirement compaction failure')
         return compact(runner, db)
 
@@ -350,6 +355,7 @@ if failure in ('expired', 'pending_lookup'):
         return result
     retention_maintenance.RetentionMaintenance.run_once = observe_sweep
 if failure == 'pending_lookup':
+    pending_accounts = ManagedDeletionOperations.pending_accounts
     def fail_lookup(self, **kwargs):
         raise RuntimeError('synthetic pending lookup failure')
     ManagedDeletionOperations.pending_accounts = fail_lookup
@@ -502,6 +508,12 @@ with TestClient(app) as client:
             assert periodic.wait(4), 'periodic retention stopped after the pending lookup failure'
             with repositories.database.read() as db:
                 assert db.execute('SELECT count(*) FROM account_messages WHERE is_deleted=0').fetchone()[0] == 0
+            release['bridge'].set()
+            analytics_release.set()
+            sleep(.5)
+            readiness(client, 'unavailable', 'unavailable')
+            ManagedDeletionOperations.pending_accounts = pending_accounts
+            wait_readiness(client, 'ready', 'ready')
         elif failure == 'expired':
             wait_status(client, canonical_url, 200)
             assert not periodic.is_set(), 'the first sweep did not wait for the inbox'
@@ -522,6 +534,11 @@ with TestClient(app) as client:
                 assert analytics_entered.wait(5)
                 readiness(client, 'unavailable', 'starting')
                 bridge_waits(client, 'unavailable')
+                sleep(.5)
+                assert client.get(bridge_url).status_code == 503, 'inbox opened without passing its check'
+                failure = 'none'
+                wait_status(client, bridge_url, 404)
+                readiness(client, 'ready', 'starting')
             else:
                 if failure == 'manager':
                     assert manager_entered.wait(5)
@@ -576,16 +593,16 @@ with TestClient(app) as client:
                     assert metrics and metrics["creator_metrics"]["message_count"] == 1
                     readiness(client, 'ready', 'ready')
                 if failure == 'analytics':
+                    tried, deadline = open_attempts, monotonic() + 8
+                    while open_attempts < tried + 3 and monotonic() < deadline:
+                        readiness(client, 'ready', 'unavailable')
+                        sleep(.05)
+                    assert open_attempts >= tried + 3, 'the check was not repeated'
+                    assert client.get(analytics_url).status_code == 503, 'analytics opened without passing its check'
+                    assert not list(settings.analytics_projection_database_path.parent.glob('*.quarantine*'))
                     LazySQLiteAnalyticsProjectionStore._open_checked_store = open_analytics
-                    store = runtime.analytics_runtime().rows.projections
-                    try:
-                        store.ensure_ready()
-                    except ProjectionStorageUnavailable:
-                        pass
-                    else:
-                        raise AssertionError('failed initial analytics validation reopened')
-                    readiness(client, 'ready', 'unavailable')
-                    assert client.get(analytics_url).status_code == 503
+                    wait_readiness(client, 'ready', 'ready')
+                    assert client.get(analytics_url).json() == {'fixture': 'saved'}
                 elif failed_retirement:
                     reply = client.get(analytics_url)
                     assert reply.status_code == 503
@@ -598,12 +615,21 @@ with TestClient(app) as client:
                     with previous.read() as db:
                         expected_version = 42 if failure == 'retirement_failure' else 55
                         assert db.execute('PRAGMA user_version').fetchone()[0] == expected_version
-                    if failure == 'retirement_failure':
-                        retry_retirement.set()
-                        compaction_release.set()
-                        wait_readiness(client, 'ready', 'ready')
-                        assert client.get(analytics_url).json() == {'fixture': 'saved'}
-                        assert not list(path.parent.glob('*.quarantine*'))
+                    if failure == 'retirement_compaction_failure':
+                        tried, deadline = compactions, monotonic() + 8
+                        while compactions < tried + 3 and monotonic() < deadline:
+                            readiness(client, 'ready', 'unavailable')
+                            sleep(.05)
+                        assert compactions >= tried + 3, 'the compaction was not repeated'
+                        assert client.get(analytics_url).status_code == 503, 'analytics opened without its compaction'
+                    retry_retirement.set()
+                    compaction_release.set()
+                    wait_readiness(client, 'ready', 'ready')
+                    assert client.get(analytics_url).json() == {'fixture': 'saved'}
+                    assert not list(path.parent.glob('*.quarantine*'))
+                    with previous.read() as db:
+                        assert db.execute("SELECT count(*) FROM sqlite_schema WHERE type='view' "
+                                          "AND name='inbox_compaction_pending'").fetchone()[0] == 0
                 else:
                     assert client.get(analytics_url).json() == {'fixture': 'saved'}
                     if failure == 'operational':

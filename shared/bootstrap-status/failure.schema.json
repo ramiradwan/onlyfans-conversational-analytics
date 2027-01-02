@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Failure of the owned Brain",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "part", "code", "error", "module", "line", "count", "ref", "ends", "needs"],
+  "properties": {
+    "schema": {"const": "ofca-failure/v1"},
+    "part": {"type": "string", "pattern": "^[a-z_]{1,32}$"},
+    "code": {"type": "string", "pattern": "^[a-z_]{1,64}$"},
+    "error": {"type": "string", "pattern": "^[A-Za-z0-9_]{1,64}$"},
+    "module": {"type": "string", "pattern": "^[A-Za-z0-9_.]{1,64}$"},
+    "line": {"type": "integer", "minimum": 0},
+    "count": {"type": "integer", "minimum": 1},
+    "ref": {"type": "string", "pattern": "^[0-9a-f]{8}$"},
+    "ends": {"type": "boolean"},
+    "needs": {"type": "integer", "minimum": 0}
+  }
+}

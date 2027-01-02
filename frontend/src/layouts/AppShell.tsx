@@ -1,7 +1,8 @@
 import { Box } from '@mui/material';
 import { useCallback, useState } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 
+import { PageBoundary } from '@/components/ui/PageBoundary';
 import { useOutOfReach } from '@/hooks/useInterrupted';
 import { componentTokens } from '@/theme';
 
@@ -15,6 +16,7 @@ export function AppShell() {
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
   const [mobileOpen, setMobileOpen] = useState(false);
   const away = useOutOfReach();
+  const { pathname } = useLocation();
 
   const handleDrawerToggle = useCallback(() => {
     setMobileOpen((isOpen) => !isOpen);
@@ -67,7 +69,7 @@ export function AppShell() {
             px: { xs: 2, sm: 3, lg: 4 },
           }}
         >
-          <Outlet />
+          <PageBoundary key={pathname}><Outlet /></PageBoundary>
         </Box>
       </Box>
     </Box>

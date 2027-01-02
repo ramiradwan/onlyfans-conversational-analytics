@@ -1,6 +1,6 @@
-/** What follows a failure: the app asks again by itself, only a new start of the app helps, this account doesn't have it,
+/** What follows a failure: the app asks again by itself, this account doesn't have it,
  * or the same request would be refused again. */
-export type Recovery = 'repeats' | 'restart' | 'none' | 'invalid';
+export type Recovery = 'repeats' | 'none' | 'invalid';
 
 /** What follows an answer that says no more than its status, and a read that got no answer.
  * The sign-in page follows a 401, so a panel only waits. */
@@ -21,6 +21,8 @@ export interface ReadFailure {
 export interface MissingPart extends Partial<Pick<ReadFailure, 'since' | 'next' | 'answer'>> {
   /** Its name on the page. The whole page has none. */
   part?: string;
+  /** The class of an error of the page, and where it was raised. */
+  raised?: string;
   /** An older result stays. This is when it was read, or null when nobody knows. */
   shown?: number | null;
 }

@@ -1,4 +1,5 @@
 //! Native prerequisite recovery before Tauri, presentation storage or Brain.
+use crate::deployment::Newest;
 use serde::Deserialize;
 use std::path::Path;
 
@@ -236,12 +237,32 @@ pub(super) fn failure_dialog_config() -> windows_sys::Win32::UI::Controls::TASKD
     config
 }
 
-pub fn show_failure(reason: &'static str) {
-    if reason == "runtime_installation_conflict" {
-        show_installation_conflict();
-        return;
+const GET_NEWEST: i32 = 1003;
+
+struct FailureDialog {
+    /// A source-selected static error code. No paths, activation arguments, account data or
+    /// credentials are exposed.
+    code: Vec<u16>,
+    /// The address that the button opens.
+    newest: Option<String>,
+}
+
+/// What the dialog says, and whether it has the button for the newest version.
+fn failure_words(reason: &str, newest: Newest) -> (&'static str, &'static str, bool) {
+    if crate::recovery::known(reason)
+        .is_some_and(|(_, answer)| answer == crate::recovery::Answer::Install)
+    {
+        let message = match newest {
+            Newest::Address(_) => "Some of its files are missing or changed. Download it, then open the file. Your saved data stays on this PC.",
+            Newest::Store => "Some of its files are missing or changed. Uninstall the app, then get it from the Microsoft Store. Your saved data stays on this PC.",
+            Newest::Unknown => "Some of its files are missing or changed. Your saved data stays on this PC.",
+        };
+        return (
+            "Conversation Analytics needs to be installed again",
+            message,
+            matches!(newest, Newest::Address(_)),
+        );
     }
-    use windows_sys::Win32::UI::{Controls::*, WindowsAndMessaging::*};
     let (heading, message) = match reason {
         "data_directory_unavailable" | "invalid_data_directory" => (
             "Your data folder is unavailable",
@@ -259,21 +280,52 @@ pub fn show_failure(reason: &'static str) {
         "webview_recovery_unavailable" => ("WebView2 recovery is unavailable", "Conversation Analytics could not open its WebView2 recovery window. Get Microsoft Edge WebView2 from Microsoft's website or ask your administrator, then open the app again."),
         _ => ("This installation could not be verified", "The app stopped before opening your saved data."),
     };
+    (heading, message, false)
+}
+
+/// Say why the app can't open. Pressing the button for the newest version closes the dialog once
+/// the browser has been asked to open its address.
+pub fn show_failure(
+    reason: &'static str,
+    newest: Newest,
+    parent: windows_sys::Win32::Foundation::HWND,
+) {
+    if reason == "runtime_installation_conflict" {
+        show_installation_conflict();
+        return;
+    }
+    use windows_sys::Win32::UI::{Controls::*, WindowsAndMessaging::*};
+    let (heading, message, button) = failure_words(reason, newest);
     let title = wide("Conversation Analytics");
     let heading = wide(heading);
     let message = wide(&crate::support_channels::dialog_content(
         message,
         crate::support_channels::COMPILED_CHANNELS,
     ));
-    // The property contains only a source-selected static error code. No
-    // paths, activation arguments, account data or credentials are exposed.
-    let code = wide(&format!("OFCA.StartupFailure.{reason}"));
+    let dialog = FailureDialog {
+        code: wide(&format!("OFCA.StartupFailure.{reason}")),
+        newest: match newest {
+            Newest::Address(address) if button => Some(address.to_owned()),
+            _ => None,
+        },
+    };
+    let get = wide("Get the newest version");
+    let button = TASKDIALOG_BUTTON {
+        nButtonID: GET_NEWEST,
+        pszButtonText: get.as_ptr(),
+    };
     let mut config = failure_dialog_config();
+    config.hwndParent = parent;
     config.pszWindowTitle = title.as_ptr();
     config.pszMainInstruction = heading.as_ptr();
     config.pszContent = message.as_ptr();
     config.pfCallback = Some(failure_callback);
-    config.lpCallbackData = code.as_ptr() as isize;
+    config.lpCallbackData = &dialog as *const FailureDialog as isize;
+    if dialog.newest.is_some() {
+        config.cButtons = 1;
+        config.pButtons = &button;
+        config.nDefaultButton = GET_NEWEST;
+    }
     if unsafe {
         TaskDialogIndirect(
             &config,
@@ -299,22 +351,30 @@ pub const FAILURE_STATE: &str = "desktop.installation_unavailable";
 unsafe extern "system" fn failure_callback(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
-    _: usize,
+    button: usize,
     _: isize,
     data: isize,
 ) -> i32 {
     use windows_sys::Win32::UI::{
-        Controls::{TDN_CREATED, TDN_DESTROYED},
+        Controls::{TDN_BUTTON_CLICKED, TDN_CREATED, TDN_DESTROYED},
         WindowsAndMessaging::{RemovePropW, SetPropW},
     };
-    let code = data as *const u16;
+    let dialog = &*(data as *const FailureDialog);
     if message == TDN_CREATED as u32 {
         SetPropW(hwnd, wide(FAILURE_STATE).as_ptr(), 1usize as _);
-        SetPropW(hwnd, code, 1usize as _);
+        SetPropW(hwnd, dialog.code.as_ptr(), 1usize as _);
     }
     if message == TDN_DESTROYED as u32 {
         RemovePropW(hwnd, wide(FAILURE_STATE).as_ptr());
-        RemovePropW(hwnd, code);
+        RemovePropW(hwnd, dialog.code.as_ptr());
+    }
+    if message == TDN_BUTTON_CLICKED as u32 && button == GET_NEWEST as usize {
+        // Any other answer than zero keeps the dialog open.
+        let opened = dialog
+            .newest
+            .as_deref()
+            .is_some_and(crate::windows::open_address);
+        return i32::from(!opened);
     }
     0
 }
@@ -407,6 +467,36 @@ mod tests {
             actions: actions.into(),
             reasons: vec![],
             downloads: 0,
+        }
+    }
+    #[test]
+    fn a_damaged_app_says_how_to_get_it_again_where_it_came_from() {
+        for (newest, step, button) in [
+            (
+                Newest::Address("https://example.test/app"),
+                "Download it, then open the file. ",
+                true,
+            ),
+            (
+                Newest::Store,
+                "Uninstall the app, then get it from the Microsoft Store. ",
+                false,
+            ),
+            (Newest::Unknown, "", false),
+        ] {
+            let (heading, message, has_button) = failure_words("invalid_installation", newest);
+            assert_eq!(
+                heading,
+                "Conversation Analytics needs to be installed again"
+            );
+            assert_eq!(
+                message,
+                format!("Some of its files are missing or changed. {step}Your saved data stays on this PC.")
+            );
+            assert_eq!(has_button, button);
+            // No other failure asks her to install the app again.
+            let (heading, _, has_button) = failure_words("servicing_pending", newest);
+            assert_eq!((heading, has_button), ("The update couldn’t finish", false));
         }
     }
     #[test]

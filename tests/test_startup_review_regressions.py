@@ -27,6 +27,7 @@ from app.api.endpoints import (
     companion_session, creator_vault, insights, text_analysis_native_acquisition, text_analysis_preview, transport_ws,
 )
 from app.bootstrap import StartupStore
+from app.core import repeats
 from app.core.readiness import look_again, startup_owner
 from app.persistence.database import LocalSQLite
 from app.persistence.deletion_operations import ManagedDeletionOperations
@@ -108,6 +109,8 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
     monkeypatch.setattr(main, "analytics_source", store)
     monkeypatch.setattr(nlp_preview_execution, "PreviewComputeOwner", lambda *args, **kwargs: object())
     monkeypatch.setattr(findings, "_preview_turn", lambda: False)
+    # A failure is shown at once.
+    monkeypatch.setattr(repeats, "QUIET_SECONDS", 0)
 
     cancel = Event()
 
@@ -638,7 +641,7 @@ async def served(tmp_path, monkeypatch):
         analytics_scheduler=s.scheduler, startup_states=main.app.state.startup_states)))
     for store, values in ((bootstrap.analytics_source, dict(
             value=object(), failed=False, storage_state=s.projections.startup_readiness,
-            needs_restart=None, account_fenced=s.database.deletion_fenced)),
+            account_fenced=s.database.deletion_fenced)),
             (bootstrap.canonical_store, dict(value=s.history, failed=False))):
         for name, value in values.items():
             monkeypatch.setattr(store, name, value)

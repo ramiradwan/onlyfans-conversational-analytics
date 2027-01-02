@@ -806,7 +806,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=canonical))
         transport_ws._guard_pairing_reader(socket, binding)
         # The real removal count makes the state different.
-        ready = SimpleNamespace(readiness=lambda account: "ready", retrying=False)
+        ready = SimpleNamespace(readiness=lambda account: "ready")
         states = StartupStates(lambda: (SimpleNamespace(value=SimpleNamespace(database=canonical)), ready, ready, None))
 
         def startup():

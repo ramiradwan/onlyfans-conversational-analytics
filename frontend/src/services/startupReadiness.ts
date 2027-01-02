@@ -3,7 +3,7 @@ import type { Removals } from '../protocol';
 
 export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
 type Reported = Record<Exclude<Store, 'fan'>, 'starting' | 'ready' | 'unavailable' | 'checking'> & Removals & {
-  retrying?: boolean; steps?: Partial<Record<Exclude<Store, 'fan'>, string>>;
+  steps?: Partial<Record<Exclude<Store, 'fan'>, string>>;
 };
 /** `settled` is the number of removals when this page last had the findings ready. */
 type Readiness = Reported & { fan: Reported['findings']; settled?: number };

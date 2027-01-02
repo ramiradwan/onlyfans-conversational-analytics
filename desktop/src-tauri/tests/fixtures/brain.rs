@@ -6,8 +6,74 @@ mod bootstrap;
 mod deployment;
 #[path = "../../src/policy.rs"]
 mod policy;
+#[path = "../../src/recovery.rs"]
+mod recovery;
 #[path = "../../src/windows.rs"]
 mod windows;
+
+const REPORT: &[u8] = b"{\"schema\":\"ofca-failure/v1\",\"part\":\"start\",\"code\":\"saved_data_newer\",\"error\":\"StartupRefused\",\"module\":\"app.core.startup_maintenance\",\"line\":1,\"count\":1,\"ref\":\"4f2a9c01\",\"ends\":true,\"needs\":0}\n";
+
+/// Do what the test has written down for this start: one line for each.
+fn follow(plan: &str, data: &std::path::Path, send: impl Fn(&[u8]) + Send + 'static) {
+    use std::io::{Read, Write};
+    let starts = std::fs::read(data.join("starts")).unwrap_or_default();
+    std::fs::write(data.join("starts"), [&starts[..], b"."].concat()).unwrap();
+    let step = plan
+        .lines()
+        .nth(starts.len())
+        .expect("no start was planned");
+    if step == "ends" {
+        std::process::exit(3);
+    }
+    if step == "reports" {
+        send(REPORT);
+        std::process::exit(78);
+    }
+    assert!(step.starts_with("serves"));
+    let listener = std::net::TcpListener::bind(("127.0.0.1", policy::PORT)).unwrap();
+    send(b"{\"schema\":\"ofca-bootstrap-status/v1\",\"seq\":3,\"phase\":\"ready-to-check-listener\",\"reason\":null}\n");
+    if step == "serves" {
+        send(include_bytes!(
+            "../../../../shared/bootstrap-status/opened.ndjson"
+        ));
+    }
+    let reports = step == "serves and reports";
+    let data = data.to_owned();
+    // The program itself goes on and ends with its parent.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, mut request) = (stream.unwrap(), Vec::new());
+            // The body is the only closing brace of the request.
+            while !request.ends_with(b"}") {
+                let mut bytes = [0; 1024];
+                let read = stream.read(&mut bytes).unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&bytes[..read]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let body = request.split("\r\n\r\n").nth(1).unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let (status, word, body) = if body == serde_json::json!({"journey_id": null}) {
+                let body = format!("{{\"entry_code\":\"{}\"}}", "A".repeat(43));
+                ("200 OK", "admitted", body)
+            } else {
+                let body = "{\"detail\":\"setup_selection_required\"}".to_owned();
+                ("409 Conflict", "refused", body)
+            };
+            let asked = std::fs::read_to_string(data.join("asked")).unwrap_or_default();
+            std::fs::write(data.join("asked"), format!("{asked}{word}\n")).unwrap();
+            if reports {
+                send(REPORT);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+}
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
@@ -47,6 +113,20 @@ fn main() {
             0
         );
         assert_eq!(written as usize, frames.len());
+        if let Ok(plan) = std::fs::read_to_string(data.join("plan")) {
+            follow(&plan, &data, move |bytes| {
+                let mut written = 0;
+                let (start, length) = (bytes.as_ptr(), bytes.len() as u32);
+                let sent = WriteFile(
+                    status as _,
+                    start,
+                    length,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+                assert!(sent != 0 && written == length);
+            });
+        }
         if data.join("servicing").exists() {
             let ready = b"{\"schema\":\"ofca-bootstrap-status/v1\",\"seq\":3,\"phase\":\"ready-to-check-listener\",\"reason\":null}\n";
             assert_ne!(

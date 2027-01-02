@@ -27,6 +27,7 @@ from app import bootstrap, main
 from app.api.dependencies import require_analytics_account
 from app.api.endpoints import saved_data, transport_ws
 from app.bootstrap import StartupStore, bridge_store, transport_manager
+from app.core import failure_report, repeats
 from app.core.readiness import startup_owner, startup_step
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.companion_pairing import CompanionPairingPersistence
@@ -471,15 +472,14 @@ def test_a_removal_right_after_the_first_list_brings_another_one(inbox):
 
 # The state itself is read from the first table, and the second one only for new messages.
 @pytest.mark.parametrize("table", ["projection_accounts", "projection_messages"])
-def test_every_page_hears_at_once_that_the_inbox_file_is_damaged(inbox, table):
-    def told(frames):
-        return [(frame["payload"]["readiness"], frame["payload"]["detail"]) for frame in frames
-                if frame["type"] == "system.state"][-1]
-
+def test_an_inbox_file_damaged_while_the_program_runs_ends_the_program(inbox, table):
+    """The file can't be replaced while it is in use. The next start makes it again from the messages."""
     seed(due=False)
     inbox.become("ready")
     store, run = transport_manager.projection.database, inbox.client.portal.call
-    with inbox.client.websocket_connect("/ws/bridge") as first:
+    told, stop = [], Mock()
+    with (inbox.client.websocket_connect("/ws/bridge") as first,
+          failure_report.connected(lambda line: told.append(json.loads(line)), stop)):
         page = connect(first)
         until_companion(first)
         the_rest(inbox.client, page, first)
@@ -491,18 +491,14 @@ def test_every_page_hears_at_once_that_the_inbox_file_is_damaged(inbox, table):
             with pytest.raises(ProjectionDamaged) as raised:
                 run(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
             assert is_unreadable(raised.value.__cause__)
-            damaged = "unavailable", "projection_damaged"
-            # The state can come once before the file is checked, and no repeat of the work has to pass.
-            until(first, lambda frame: frame["type"] == "system.state" and told([frame]) == damaged)
+            assert [(report["part"], report["code"], report["ends"]) for report in told] == [
+                ("inbox", "inbox_damaged", True)]
+            stop.assert_called_once_with()
             # No repeat is left, and the sweep that runs each second goes on.
             # A prior attempt can leave a cancelled handle on the same failure record.
             timer = transport_manager._projection_failures[DEV_ACCOUNT_ID].repeat
             assert timer is None or timer.cancelled()
             run(transport_manager.expire, datetime.now(timezone.utc))
-            with inbox.client.websocket_connect("/ws/bridge") as second:
-                page = connect(second)
-                frames = until_companion(second)
-                assert told(frames + the_rest(inbox.client, page, second)) == damaged
         finally:
             run(transport_manager.stop)
             _close_kept(store.path)
@@ -829,15 +825,21 @@ def test_a_store_tells_every_change_of_its_state(monkeypatch):
     assert heard == ["ready", "unavailable", "unavailable"]
 
 
-@pytest.mark.parametrize("cause,retrying", [("sweep", True), ("storage", True), ("validation", False),
-                                            ("services", False), ("start", False)])
-async def test_the_state_tells_whether_the_program_tries_again(monkeypatch, cause, retrying):
-    """Only a cause that ends without a restart is `retrying`, in the state and in a refused read."""
-    services = SimpleNamespace(bound=False, failure="failed" if cause == "services" else None)
-    projections = SimpleNamespace(startup_readiness=lambda: "unavailable" if cause in ("storage", "validation") else "ready",
-                                  initial_validation_failed=cause == "validation", ensure_ready=lambda: None)
-    owner = SimpleNamespace(startup_services_bound=lambda _: cause != "services",
-                            start_default_analytics_runtime=AsyncMock(side_effect=RuntimeError if cause == "start" else None))
+@pytest.mark.parametrize("cause", ["sweep", "check", "import", "storage", "start", "services"])
+async def test_analytics_open_by_themselves_when_their_cause_ends(monkeypatch, cause):
+    """A cause that lasts is shown, and the program goes on trying. A refused read names when to ask again."""
+    failing, clock = {cause}, SimpleNamespace(now=0.0)
+    monkeypatch.setattr(repeats, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def unless(name, answer=None):
+        if name in failing:
+            raise RuntimeError(name)
+        return answer
+
+    services = SimpleNamespace(bound=False, failing=cause == "services")
+    projections = SimpleNamespace(startup_readiness=lambda: "ready", ensure_ready=lambda: unless("storage"))
+    owner = SimpleNamespace(startup_services_bound=lambda _: "services" not in failing,
+                            start_default_analytics_runtime=AsyncMock(side_effect=lambda: unless("start")))
     runtime = SimpleNamespace(rows=SimpleNamespace(projections=projections, start=lambda **_: None),
                               scheduler=None, questions=SimpleNamespace(report_clock=None),
                               dependencies=services, findings=None)
@@ -846,25 +848,34 @@ async def test_the_state_tells_whether_the_program_tries_again(monkeypatch, caus
         monkeypatch.setattr(module, "analytics_source", source)
     monkeypatch.setattr(main.app.state, "analytics_scheduler", None, raising=False)
     monkeypatch.setattr(main.app.state, "report_clock", None, raising=False)
-    monkeypatch.setattr(main, "_check_retained_store", AsyncMock())
-    monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
-    monkeypatch.setattr(main, "prepare_optional_analytics", lambda: None)
+    monkeypatch.setattr(main, "_check_retained_store", AsyncMock(side_effect=lambda name: unless("check")))
+    monkeypatch.setattr(main, "_analytics_runtime", lambda: unless("import", owner))
+    monkeypatch.setattr(main, "prepare_optional_analytics", Mock())
     monkeypatch.setattr(main, "start_optional_dependencies", AsyncMock())
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)
+
+    def wait(pause):
+        # The cause lasts for longer than a failure is kept quiet.
+        clock.now += pause
+        if clock.now > 60:
+            time.sleep(.01)
+        return cancel.is_set()
+
     cancel, sweep = Event(), SimpleNamespace(state="unavailable" if cause == "sweep" else "ready")
+    monkeypatch.setattr(cancel, "wait", wait)
     start = asyncio.create_task(main._start_durable_analytics(cancel, asyncio.Event(), sweep))
     try:
         await wait_for_test_state(lambda: source.readiness() == "unavailable")
-        state = await main.app.state.startup_states.read(DEV_ACCOUNT_ID)
-        assert (state.analytics, bool(state.retrying)) == ("unavailable", retrying)
+        assert (await main.app.state.startup_states.read(DEV_ACCOUNT_ID)).analytics == "unavailable"
         with pytest.raises(HTTPException) as refused:
             require_analytics_account(DEV_ACCOUNT_ID)
-        assert (refused.value.status_code, refused.value.headers.get("Retry-After")) == (503, "5" if retrying else None)
-        if cause == "sweep":
-            sweep.state = "ready"
-            await asyncio.wait_for(start, TEST_WAIT_SECONDS)
-            state = await main.app.state.startup_states.read(DEV_ACCOUNT_ID)
-            assert (state.analytics, "retrying" in state.fields) == ("ready", False)
+        assert (refused.value.status_code, refused.value.headers.get("Retry-After")) == (503, "5")
+        failing.clear()
+        sweep.state = "ready"
+        await asyncio.wait_for(start, TEST_WAIT_SECONDS)
+        assert (await main.app.state.startup_states.read(DEV_ACCOUNT_ID)).analytics == "ready"
+        # What the program installs once isn't installed again with each attempt.
+        main.prepare_optional_analytics.assert_called_once_with()
     finally:
         cancel.set()
         await asyncio.gather(start, return_exceptions=True)

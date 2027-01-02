@@ -6,7 +6,7 @@ import { chromium } from 'playwright';
 const desktop = new URL('../../desktop/', import.meta.url);
 const origin = 'http://bridge.localhost:17871';
 
-test('Get help opens in a signed-out desktop window without sending the review reference or launching a browser', async () => {
+test('the window keeps its buttons on every page, and Get help opens in a signed-out window without sending the review reference or launching a browser', async () => {
   const [frame, help] = await Promise.all(['window-frame.js', 'startup-help.js']
     .map(name => readFile(new URL(name, desktop), 'utf8')));
   const contacts = { telegram: 'https://chat.example.com/support' };
@@ -45,6 +45,17 @@ test('Get help opens in a signed-out desktop window without sending the review r
         assert.equal(context.pages().length, 1);
         assert.deepEqual(requests, [url]);
       } finally { await context.close(); }
+    }
+
+    // A page can be loaded again at its own address. The window has no other frame.
+    const { remote } = JSON.parse(await readFile(new URL('src-tauri/capabilities/window-frame.json', desktop), 'utf8'));
+    const page = await browser.newPage();
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<main>Page</main>' }));
+    await page.addInitScript({ content: `window.__TAURI__ = { core: { invoke: async () => false } };\n${frame}\n(${help})(${JSON.stringify(contacts)});` });
+    for (const address of remote.urls) {
+      await page.goto(address.replace('*', 'step'));
+      assert.deepEqual(await page.getByRole('banner').getByRole('button').evaluateAll(nodes => nodes.map(node => node.title || node.textContent).sort()),
+        ['Close window', 'Get help', 'Maximize', 'Minimize'], address);
     }
 
     const browserPage = await browser.newPage();

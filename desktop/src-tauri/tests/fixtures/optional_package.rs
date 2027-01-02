@@ -6,6 +6,8 @@ mod bootstrap;
 mod deployment;
 #[path = "../../src/policy.rs"]
 mod policy;
+#[path = "../../src/recovery.rs"]
+mod recovery;
 #[cfg(debug_assertions)]
 #[path = "../../src/servicing.rs"]
 mod servicing;

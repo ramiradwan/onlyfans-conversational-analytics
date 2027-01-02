@@ -7,7 +7,7 @@ from pathlib import Path
 from app.persistence.backup import backup_canonical_database
 from app.persistence.database import CanonicalSQLite
 from app.persistence.factory import create_canonical_repositories
-from app.persistence.migrations import MigrationRunner
+from app.persistence.migrations import MigrationError, MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_migration_backup_with_deletion_barriers
 
@@ -119,6 +119,52 @@ def test_migration_backup_publication_prunes_cohorts_older_than_thirty_days(
     assert not old.exists()
     assert not old.with_name(old.name + ".manifest.json").exists()
     assert not old.with_name(old.name + ".key.dpapi").exists()
+
+
+def _publish(runner: MigrationRunner) -> Path:
+    catalog = runner._load_catalog()
+    with runner.database.read() as connection:
+        return runner._backup(connection, runner._validate_applied(connection, catalog), catalog[-1].version)
+
+
+def test_a_repeated_migration_step_keeps_only_its_newest_backup(tmp_path: Path) -> None:
+    runner = MigrationRunner(CanonicalSQLite(tmp_path / "canonical.sqlite3"))
+    runner.run()
+    first = _publish(runner)
+    step = first.name.partition(".2")[0]
+    cut_off = [first.with_name(f"{step}.20260831T120000000000Z-deadbeef.bak.tmp{suffix}")
+               for suffix in ("", "-wal", "-shm", "-journal")]
+    others = [first.with_name(first.name.replace(before, after, 1)) for before, after in (
+        ("canonical.", "auth."), (".schema-v", ".schema-v1"), ("-to-v", "-to-v1"))]
+    for path in (*cut_off, *others):
+        path.write_bytes(b"synthetic")
+
+    second = _publish(runner)
+
+    assert sorted(second.parent.iterdir()) == sorted((second, *others))
+
+
+def test_an_earlier_backup_stays_until_the_new_one_is_verified(tmp_path: Path, monkeypatch) -> None:
+    from app.persistence import migrations
+
+    runner = MigrationRunner(CanonicalSQLite(tmp_path / "canonical.sqlite3"))
+    runner.run()
+    first = _publish(runner)
+    content = first.read_bytes()
+
+    def damage(source, backup, should_cancel):
+        backup.execute("CREATE TABLE synthetic(value TEXT)")
+        backup.execute("INSERT INTO synthetic VALUES (NULL)")
+        backup.execute("PRAGMA writable_schema=ON")
+        backup.execute("UPDATE sqlite_schema SET sql='CREATE TABLE synthetic(value TEXT NOT NULL)' "
+                       "WHERE name='synthetic'")
+        backup.commit()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(migrations, "copy_with_progress", damage)
+        with pytest.raises(MigrationError, match="verification failed"):
+            _publish(runner)
+    assert [path.read_bytes() for path in first.parent.iterdir()] == [content]
 
 
 def test_stale_migration_recovery_cannot_resurrect_deleted_content(tmp_path: Path) -> None:

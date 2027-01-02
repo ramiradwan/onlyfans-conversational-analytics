@@ -407,6 +407,7 @@
     "tests/test_nlp_task_subsets.py": 4,
     "tests/test_onboarding_enrollment_runtime.py": 4,
     "tests/test_onboarding_owner_effects.py": 4,
+    "tests/test_opening_repeats.py": 3,
     "tests/test_packaged_runtime.py": 4,
     "tests/test_packaging_build_mode.py": 1,
     "tests/test_packaging_smoke.py": 1,

@@ -111,6 +111,41 @@ pub fn validate_msix_coexistence(
     Ok(())
 }
 
+/// Where the newest version of the app comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Newest<'a> {
+    /// The app's own address of it.
+    Address(&'a str),
+    /// The Microsoft Store. The app has no address of its page there yet.
+    Store,
+    /// The app can't tell where it came from.
+    Unknown,
+}
+
+impl<'a> Newest<'a> {
+    pub fn of(release: Option<&'a DesktopRelease>) -> Self {
+        let Some(release) = release else {
+            return Self::Unknown;
+        };
+        match (
+            release.update_owner.as_str(),
+            release.app_installer_uri.as_deref(),
+        ) {
+            ("direct-appinstaller", Some(address)) => Self::Address(address),
+            ("microsoft-store", _) => Self::Store,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Address(_) => "address",
+            Self::Store => "store",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DesktopRelease {
     schema: String,
@@ -559,6 +594,24 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_direct_installation_knows_the_address_of_its_newest_version() {
+        let [direct, store] = [
+            include_str!("../../../shared/desktop-release/qualification-direct.json"),
+            include_str!("../../../shared/desktop-release/qualification-store.json"),
+        ]
+        .map(|text| serde_json::from_str::<DesktopRelease>(text).unwrap());
+        let address = direct.app_installer_uri.as_deref().unwrap();
+        assert!(address.starts_with("https://"));
+        for (release, newest, name) in [
+            (Some(&direct), Newest::Address(address), "address"),
+            (Some(&store), Newest::Store, "store"),
+            (None, Newest::Unknown, "unknown"),
+        ] {
+            assert_eq!(Newest::of(release), newest);
+            assert_eq!(newest.name(), name);
+        }
+    }
     #[test]
     fn shared_related_cases_preserve_current_and_future_contexts() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(

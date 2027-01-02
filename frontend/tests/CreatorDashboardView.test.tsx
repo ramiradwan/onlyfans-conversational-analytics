@@ -1229,7 +1229,7 @@ describe('CreatorDashboardView', () => {
     const check = () => expect(other === 'the connection has a problem'
       ? screen.getByRole('button', { name: /Your numbers couldn’t update/ }) : screen.getByRole('alert')).toBeTruthy();
     check();
-    for (const detail of ['projection_failed', null, 'projection_damaged']) {
+    for (const detail of ['projection_failed', null]) {
       act(() => store.setSystem(preparing(true, detail)));
       expect(screen.queryByRole('alert')).toBeNull();
       if (detail) expect(screen.getByRole('button', { name: /Your numbers couldn’t update/ })).toBeTruthy();
@@ -1237,21 +1237,6 @@ describe('CreatorDashboardView', () => {
     }
     act(() => store.setSystem(preparing(false)));
     check();
-  });
-
-  it('asks for a new start in the place of the numbers once the inbox is damaged', async () => {
-    const store = readyStore();
-    render(<PageHeader />);
-    await renderDashboard(store);
-    act(() => store.setSystem(preparing(true, 'projection_damaged')));
-    expect(screen.getByRole('button', { name: /Your numbers couldn’t update/ }).getAttribute('data-phase')).toBe('closed');
-    expect(screen.getAllByText(/Quit the app/)).toHaveLength(1);
-    expectStat('Messages', '19');
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-    expect(pageStatus()).toEqual(emptyHeader);
-    act(() => store.setSystem(preparing(false)));
-    expect(screen.queryByRole('alert')).toBeNull();
-    expectStat('Messages', '19');
   });
 
   it.each([['repeats', 'projection_failed', null, ''],

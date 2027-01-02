@@ -26,7 +26,9 @@ from app.analytics.nlp_processing import MENTION_RESIDENCE_SOURCES, FindingsRunn
 from app.analytics.nlp_execution import require_findings_execution
 from app.analytics.query_execution import QuestionCancelled
 from app.analytics.scheduling import _OwnedBoundedExecutor
+from app.core import failure_report
 from app.core.readiness import look_again
+from app.core.repeats import Repeats
 from app.models.text_analysis_enrollment import EnrollmentBindingSuperseded
 from app.nlp.profiles import read_profile
 
@@ -83,6 +85,7 @@ class FindingsRuntime:
         self._stop = threading.Event()
         self._wake = asyncio.Event()
         self._retry_failed_binding = False
+        self._repeats = Repeats()
         self._executor = _OwnedBoundedExecutor(max_workers=1, max_tasks=1,
             thread_name_prefix='analytics-findings')
         self._task = None
@@ -121,6 +124,11 @@ class FindingsRuntime:
     @property
     def bound(self) -> bool:
         return self._dependencies.bound and not self._failed and not self._stop.is_set()
+
+    @property
+    def failing(self) -> bool:
+        """Whether the binding has failed for long enough to be shown."""
+        return not self.bound and self._repeats.lasts
 
     def start(self, scheduler):
         if self._task is None and not self._stop.is_set():
@@ -200,11 +208,15 @@ class FindingsRuntime:
             if self._native_acquisition is not None:
                 from app.services.text_analysis_native_acquisition import configure_native_text_analysis_acquisition
                 configure_native_text_analysis_acquisition(self._native_acquisition)
-        except Exception:
+        except Exception as error:
             self._record_failure()
+            self._repeats.failed()
+            failure_report.report("analytics", "analytics_unavailable", error)
+            look_again()
             raise
         self._failed = False
         self.failure = None
+        self._repeats.succeeded()
         look_again()
         return True
 
@@ -387,7 +399,7 @@ class FindingsRuntime:
 
     async def _run(self, scheduler):
         while not self._stop.is_set():
-            self._retry_failed_binding = self._wake.is_set()
+            self._retry_failed_binding = self._wake.is_set() or self._repeats.due
             self._wake.clear()
             try:
                 self._future = self._executor.submit(self._turn)
@@ -409,7 +421,6 @@ class FindingsRuntime:
         first, self.failure = self.failure is None, 'findings_unavailable'
         if first:
             LOGGER.warning('analytics_findings_event reason_code=processing_unavailable')
-            look_again()
 
     def abort(self):
         self.begin_stop()

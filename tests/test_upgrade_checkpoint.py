@@ -375,8 +375,10 @@ def test_insufficient_space_and_cancellation_precede_authoritative_writes(tmp_pa
     seed(root, stores)
     before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
     monkeypatch.setattr(upgrade, "_available_disk_bytes", lambda _: 0)
-    with pytest.raises(upgrade.UpgradeRecoveryRequired, match="space_insufficient"):
+    with pytest.raises(upgrade.UpgradeRecoveryRequired, match="space_insufficient") as refused:
         upgrade.maintain_existing_stores(root, stores, release_id="synthetic-B")
+    stores_size = sum(len(data) for name, data in before.items() if ".sqlite3" in name)
+    assert refused.value.needs == 3 * stores_size + upgrade._RESERVE_BYTES
     assert {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()} == before
     assert [value(root, store) for store in stores] == ["before migration"] * 2
     assert not (root / upgrade.JOURNAL_FILENAME).exists()

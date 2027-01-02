@@ -45,7 +45,6 @@ vi.mock('../src/routing/AppRouter', () => ({
 const inbox = 'Opening your inbox…';
 const analytics = 'Getting your analytics ready…';
 const report = 'Getting your report ready…';
-const quitAndOpen = 'Quit the app from its icon next to the clock, then open it again.';
 const starting = () => Response.json({ detail: 'starting' }, { status: 503 });
 const everyStore = (state: string) => ({ inbox: state, findings: state, analytics: state });
 let program: ReturnType<typeof programFixture>;
@@ -218,7 +217,7 @@ it('takes a step from the connection, by the time that has passed and whatever t
   // The service's model takes and refuses the same values (tests/test_startup_review_regressions.py).
   expect([everyStore('analytics_check'), { inbox: 'inbox_update' }, {}, { inbox: '' }, { vault: 'inbox_check' }, { inbox: true }, null]
     .map(steps => valid({ ...frame, steps }))).toEqual([true, true, true, false, false, false, false]);
-  expect([known, { ...frame, retrying: true }, { ...frame, retrying: 'yes' }].map(valid)).toEqual([true, true, false]);
+  expect([known, { ...known, analytics: 'repeating' }].map(valid)).toEqual([true, false]);
   const stop = startReadiness(vi.fn(), 'fixture');
   const step = everyStore('analytics_check');
   try {
@@ -338,25 +337,20 @@ it('returns to starting on a message read and repeats the read only after readin
 it('uses unavailable copy only for a reported failure and recovers from it', async () => {
   await open(everyStore('unavailable'));
   expect(failures().sort()).toEqual(['Analytics couldn’t load.', 'Conversations couldn’t load.', 'Your report couldn’t load.', 'Your report couldn’t load.']);
-  expect(screen.getAllByText(quitAndOpen)).toHaveLength(4);
   expect(screen.getByText('Change dates').closest('[inert]')).toBeTruthy();
   await push(everyStore('ready'));
   await advance(50);
-  expect(screen.queryByText(/Quit the app/)).toBeNull();
+  expect(failures()).toEqual([]);
   expect(program.sockets).toHaveLength(1);
 });
 
-it('asks for a restart only for a failure that does not end by itself', async () => {
-  await open({ inbox: 'ready', findings: 'unavailable', analytics: 'unavailable', retrying: true });
-  const titles = ['Analytics couldn’t load.', 'Your report couldn’t load.', 'Your report couldn’t load.'];
-  expect(failures().sort()).toEqual(titles);
-  expect(screen.queryByText(/Quit the app/)).toBeNull();
-  await push({ retrying: undefined });
-  expect(failures().sort()).toEqual(titles);
-  expect(screen.getAllByText(quitAndOpen)).toHaveLength(3);
-  expect(document.body.textContent).not.toContain('The app keeps trying.');
-  await push({ retrying: true });
-  expect(screen.queryByText(/Quit the app/)).toBeNull();
+it('opens the analytics in place once the program has them, without a word to do anything', async () => {
+  await open({ inbox: 'ready', findings: 'unavailable', analytics: 'unavailable' });
+  expect(failures().sort()).toEqual(['Analytics couldn’t load.', 'Your report couldn’t load.', 'Your report couldn’t load.']);
+  expect(document.body.textContent).not.toMatch(/Quit the app|Try again|The app keeps trying/);
+  await push({ findings: 'ready', analytics: 'ready' });
+  await advance(50);
+  expect(failures()).toEqual([]);
 });
 
 it('leaves no connection, request or timer behind on teardown', async () => {

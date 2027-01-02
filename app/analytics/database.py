@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from app.persistence.database import ProjectionsSQLite, SQLiteConfigurationError, SQLiteFileChangedError
-from app.persistence.migrations import MigrationError, MigrationFileChangedError, MigrationRunner
+from app.persistence.migrations import MigrationError, MigrationFileChangedError, MigrationRunner, is_unreadable
 
 
 # Restore the caller's cache target before handing off the validated reader.
@@ -90,9 +91,8 @@ class ReportUpgradeError(ProjectionUpgradeError):
 class GraphRetirementUpgradeError(ProjectionUpgradeError):
     """Graph retirement did not finish in the startup store."""
 
-    def __init__(self, *, migration_committed: bool = False):
+    def __init__(self):
         super().__init__("graph retirement upgrade incomplete")
-        self.migration_committed = migration_committed
 
 
 def apply_analytics_migration(connection, migration):
@@ -119,6 +119,8 @@ class _AnalyticsMigrationRunner(MigrationRunner):
 
     def _apply(self, connection, migration):
         if migration.name == "retire_built_in_graph":
+            # As in the inbox store, the file stays marked until it is compacted.
+            migration = replace(migration, sql=f"{migration.sql}\nCREATE VIEW inbox_compaction_pending AS SELECT 1;")
             try:
                 return super()._apply(connection, migration)
             except Exception as error:
@@ -147,7 +149,9 @@ class _AnalyticsMigrationRunner(MigrationRunner):
             raise
         except Exception as error:
             self._check_cancellation()
-            raise GraphRetirementUpgradeError(migration_committed=True) from error
+            if is_unreadable(error):
+                raise
+            raise GraphRetirementUpgradeError() from error
 
     def _backup(self, source, applied, target_version):
         try:

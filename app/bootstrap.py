@@ -13,9 +13,9 @@ StartupStoreState = Literal["starting", "ready", "unavailable"]
 
 
 class StoreUnavailable(RuntimeError):
-    def __init__(self, detail: str, retrying: bool = False):
+    def __init__(self, detail: str):
         super().__init__(detail)
-        self.detail, self.retrying = detail, retrying
+        self.detail = detail
 
 
 class StartupStore:
@@ -24,7 +24,6 @@ class StartupStore:
         self.value = None
         self.failed = False
         self.storage_state: Callable[[], StartupStoreState] | None = None
-        self.needs_restart: Callable[[], bool] | None = None
         self.account_fenced: Callable[[str], bool] | None = None
 
     def __setattr__(self, name, value):
@@ -41,15 +40,10 @@ class StartupStore:
             return "starting"
         return state
 
-    @property
-    def retrying(self) -> bool:
-        """Whether the program tries an unavailable store again by itself."""
-        return not (self.failed or self.needs_restart is not None and self.needs_restart())
-
     def require(self, account: str | None = None):
         state = self.readiness(account)
         if state == "unavailable":
-            raise StoreUnavailable(self.failure_detail, self.retrying)
+            raise StoreUnavailable(self.failure_detail)
         if state != "ready":
             raise StoreUnavailable("starting")
         return self.value

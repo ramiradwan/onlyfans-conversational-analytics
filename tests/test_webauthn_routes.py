@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,9 +26,11 @@ from app.api.security import (
     csrf_token,
     get_authenticated_runtime_policy,
     get_runtime_policy,
+    webauthn_session_token,
 )
 from app.core.config import settings
 from app.persistence.auth import (
+    BridgeSessionIssue,
     InstallationKeyReference,
     InstallationKeyReservation,
     RevocationKey,
@@ -481,6 +486,44 @@ def test_login_finish_without_a_prior_session_mints_grant_authority_session(
         "role": "creator",
         "platform_creator_id": None,
     }
+
+
+NEW_START = """
+import json, sys
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from app.api.activation import require_activated_runtime
+from app.api.endpoints import webauthn
+from app.core.config import settings
+
+application = FastAPI()
+application.include_router(webauthn.router)
+application.dependency_overrides[require_activated_runtime] = lambda: None
+with TestClient(application, base_url=sys.argv[1]) as client:
+    print(json.dumps(client.get("/api/v1/webauthn/session-state", headers={
+        "Cookie": settings.bridge_session_cookie_name + "=" + sys.stdin.read(),
+        "Sec-Fetch-Site": "same-origin"}).json()))
+"""
+
+
+@pytest.mark.parametrize("secret", ["kept", "changed"])
+def test_a_new_start_of_the_program_keeps_her_signed_in(tmp_path, secret):
+    """Nothing of the sign-in is only in memory: the store holds it, and the secret is in the settings file."""
+    store = _seeded_store(tmp_path / "auth.sqlite3", datetime.now(timezone.utc))
+    _register_public_key(store, ec.generate_private_key(ec.SECP256R1()))
+    session = store.issue_bridge_session(BridgeSessionIssue(
+        CREDENTIAL_ID, PRINCIPAL_ID, ACCOUNT_ID, "creator", datetime.now(timezone.utc) + timedelta(minutes=50),
+        ("installation_grant-http", "membership_snapshot-http", "creator_account_binding-http")))
+    environment = os.environ | {
+        "AUTH_DATABASE_PATH": str(store.database.path),
+        "WEBSOCKET_AUTH_MODE": "local_session", "LOCAL_PRINCIPAL_ID": "configured-principal",
+        "LOCAL_SESSION_BOOTSTRAP_TOKEN": "a-bootstrap-token-of-this-test-alone",
+        "SECURITY_SIGNING_SECRET": settings.security_signing_secret.get_secret_value() if secret == "kept" else "x" * 40}
+    started = subprocess.run([sys.executable, "-c", NEW_START, ORIGIN], cwd=Path(__file__).resolve().parents[1],
+                             input=webauthn_session_token(session.policy.identity, session.session_value),
+                             env=environment, capture_output=True, text=True, check=True, timeout=60)
+    state = json.loads(started.stdout.splitlines()[-1])
+    assert (state["enrolled"], state["authenticated"]) == (True, secret == "kept")
 
 
 def test_identity_carrying_webauthn_request_rejects_wrong_csrf_value(

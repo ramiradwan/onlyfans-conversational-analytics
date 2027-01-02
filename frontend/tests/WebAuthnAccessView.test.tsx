@@ -147,7 +147,7 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     <SavedDataView />
   </ThemeProvider>);
   if (action === 'startup') {
-    expect(await screen.findByText(/Quit the app from its icon/)).toBeTruthy();
+    expect(await screen.findByText('Your inbox couldn’t load.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Unlock saved data' })).toBeNull();
     expect(screen.getByRole('button', { name: /Your inbox couldn’t load/ }).getAttribute('data-phase')).toBe('closed');
     await opened();

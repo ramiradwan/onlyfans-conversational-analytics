@@ -1,11 +1,11 @@
 import { Box, IconButton, Popover, Typography, type Theme } from '@mui/material';
 import type { SystemStyleObject } from '@mui/system';
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
 import { FailureDetails } from './FailureDetails';
 import { VisuallyHidden } from './VisuallyHidden';
 import { useOutOfReach } from '../../hooks/useInterrupted';
-import { failureWords, partName, quitAndOpen, type Failure } from '../../services/startupCopy';
+import { failureTitle, partName, type Failure } from '../../services/startupCopy';
 
 type Problem = Failure | null | undefined;
 
@@ -31,13 +31,6 @@ export function Unavailable({ children }: { children: ReactNode }) {
   return <Typography variant="body2" role="status" sx={{ overflowWrap: 'anywhere', color: 'text.secondary' }}>{children}</Typography>;
 }
 
-// A page that gives the instruction once covers its other missing parts too.
-export const RestartExplained = createContext(false);
-
-export function RestartAdvice({ failure }: { failure: Problem }) {
-  return !useContext(RestartExplained) && failure?.recovery === 'restart' ? <Typography variant="body2">{quitAndOpen}</Typography> : null;
-}
-
 /** A refusal replaces the content. All other failures keep its shapes. */
 export function Missing({ failure, sx, children }: {
   failure: Problem;
@@ -46,10 +39,9 @@ export function Missing({ failure, sx, children }: {
 }) {
   const light = useReadLight(failure);
   if (failure?.recovery === 'none') return <Box sx={sx}>
-    <Unavailable>{failureWords(failure).title}</Unavailable>
+    <Unavailable>{failureTitle(failure)}</Unavailable>
   </Box>;
   return <Box data-read={light} sx={{ position: 'relative', minWidth: 0, ...sx }}>
-    <RestartAdvice failure={failure} />
     {children}
   </Box>;
 }
@@ -59,7 +51,7 @@ export function ReadSign({ failure, retained = false }: { failure: Problem; reta
   const phase = useReadPhase(failure);
   const away = useOutOfReach();
   return <Box component="span" sx={{ display: 'inline-flex', flex: '0 0 44px', width: 44, height: 44, my: '-12px', alignSelf: 'center', verticalAlign: 'middle' }}>
-    {failure && phase && !away && <Sign failure={failure} title={failureWords(failure, retained).title} phase={phase} />}
+    {failure && phase && !away && <Sign failure={failure} title={failureTitle(failure, retained)} phase={phase} />}
   </Box>;
 }
 
@@ -109,7 +101,8 @@ function Sign({ failure, title, phase }: { failure: Failure; title: string; phas
         width: 316, maxWidth: 'calc(100vw - 32px)', borderRadius: '16px', border: 1,
         borderColor: 'communication.incomingBorder', p: '16px 16px 4px', bgcolor: 'background.paper',
       } } }}>
-      <FailureDetails title={title} missing={{ ...failure, since: failure.since ?? noticed, next: phase === 'closed' ? null : failure.next, part: partName(failure.missing) }} />
+      {/* The title of a whole page stands right above its card. */}
+      <FailureDetails title={failure.missing === 'page' ? undefined : title} missing={{ ...failure, since: failure.since ?? noticed, next: phase === 'closed' ? null : failure.next, part: partName(failure.missing) }} />
     </Popover>
   </>;
 }

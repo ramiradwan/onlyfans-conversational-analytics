@@ -66,8 +66,7 @@ def require_analytics_account(account: str, *, runtime: bool = True, scoped: boo
     except StoreUnavailable as error:
         if error.detail != "starting":
             availability = "error"
-            if error.retrying:
-                headers["Retry-After"] = "5"
+            headers["Retry-After"] = "5"
     except (sqlite_api.Error, SQLiteConfigurationError):
         availability = "error"
     error = ProjectionUnavailable(availability=availability)

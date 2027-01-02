@@ -38,7 +38,7 @@ import type { SavedWords } from '../components/inbox/useSavedWords';
 import { OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
 import { Covered } from '../components/ui/Covered';
-import { RestartAdvice, Unavailable } from '../components/ui/Missing';
+import { Unavailable } from '../components/ui/Missing';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
 import { StateCard } from '../components/ui/StateCard';
 import { VisuallyHidden } from '../components/ui/VisuallyHidden';
@@ -52,7 +52,7 @@ import {
   StaleMessageCursorError,
   type MessageApi,
 } from '../services/messageApi';
-import { asFailure, failureWords } from '../services/startupCopy';
+import { asFailure, failureTitle } from '../services/startupCopy';
 import { websocketService } from '../services/websocketService';
 import { useAnalyticsStore } from '../store/analyticsStore';
 import { ResultRead } from '../store/resultRead';
@@ -326,7 +326,7 @@ function Inbox({
   const opening = useStartupMessage('conversations');
   const listFailure = asFailure(opening) ?? inboxFailure('conversations', state);
   const issue = getIssue(state, Boolean(opening || listFailure));
-  const covered = hasSnapshot && asFailure(opening)?.recovery === 'restart';
+  const covered = hasSnapshot && asFailure(opening) !== null;
   const startup = !issue && !listFailure && typeof opening === 'string' ? opening : null;
   const refused = listFailure?.recovery === 'none';
   usePageStatus(listFailure ? quiet : null);
@@ -549,7 +549,7 @@ function Inbox({
         readiness={!recurringWorkspace ? 'pending' : renewing ? 'renewing' : publicationStatus}
         hidden={!cardShown} close={cardShown && (isShared || recurringWorkspace) && <HideFanCard ref={cardButton} onClick={toggleCard} />}
         opened={layout.subject} onOpen={openSubject} onShowInChat={showInChat} />
-    : <FanCard><Box role="status" sx={{ p: 1.25 }}><Unavailable>{failureWords({ missing: 'subjects', recovery: 'none' }).title}</Unavailable></Box></FanCard>;
+    : <FanCard><Box role="status" sx={{ p: 1.25 }}><Unavailable>{failureTitle({ missing: 'subjects', recovery: 'none' })}</Unavailable></Box></FanCard>;
 
   const cardBeside = cardShown && !isShared;
   const cardBelow = cardShown && isShared;
@@ -607,14 +607,13 @@ function Inbox({
           notice={listFailure ? null : issue && pane !== 'failed' ? { title: issue.title, body: issue.detail, severity: issue.severity }
             : pane === 'ready' ? chatNotice : null}
         />
-        <RestartAdvice failure={pane === 'loading' || covered ? null : listFailure} />
       </Box>
 
       <Box data-reserved-region="inbox-content" data-region-role="scroll" sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable' }}>
       {pane === 'opening' ? null : pane === 'failed' && issue ? (
         <StateCard ref={failureRef} title={issue.title} body={issue.detail} />
       ) : pane === 'refused' && listFailure ? (
-        <Box ref={failureRef} tabIndex={-1}><Unavailable>{failureWords(listFailure).title}</Unavailable></Box>
+        <Box ref={failureRef} tabIndex={-1}><Unavailable>{failureTitle(listFailure)}</Unavailable></Box>
       ) : pane === 'setup' ? (
         connection === 'connected' ? <OnboardingEmptyActivity shows="Conversations" waitingForMessages={collecting} collectionOn={collecting} />
           : connection === 'unknown' ? null : <SetupPrompt title="Set up your browser to see your conversations" />

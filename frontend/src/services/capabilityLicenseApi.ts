@@ -1,4 +1,3 @@
-import { quitAndOpen } from './startupCopy';
 import { scoped } from './startupReadiness';
 import type { AnalysisReadiness } from '../../onboarding/client.js';
 import { activationRecovery, recoveryClass } from '../../shared-setup/recovery.js';
@@ -62,7 +61,7 @@ function parseRedemption(value: unknown): CapabilityLicenseRedemptionAccepted {
 }
 
 const WRONG_SETUP = 'This code was made for a different computer or account.';
-const RESTART = 'The desktop app couldn’t finish activating. ' + quitAndOpen;
+const UNCONFIRMED = 'This code couldn’t be confirmed.';
 const UNREACHABLE = 'Activation couldn’t be confirmed.';
 
 const REFUSAL_MESSAGES: Record<string, string> = {
@@ -71,9 +70,9 @@ const REFUSAL_MESSAGES: Record<string, string> = {
   redemption_conflict: 'This code has already been used.',
   redemption_unauthorized: WRONG_SETUP,
   redemption_mismatch: WRONG_SETUP,
-  local_installation_authority_unavailable: RESTART,
-  installation_key_unavailable: RESTART,
-  durable_store_unavailable: RESTART,
+  local_installation_authority_unavailable: UNCONFIRMED,
+  installation_key_unavailable: UNCONFIRMED,
+  durable_store_unavailable: UNCONFIRMED,
   hosted_origin_unavailable: UNREACHABLE,
   hosted_unavailable: UNREACHABLE,
 };

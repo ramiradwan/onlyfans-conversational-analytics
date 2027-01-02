@@ -1062,7 +1062,6 @@ def follower(world, projections=None):
     if projections is None:
         projections = SimpleNamespace(database=world.rows)
     projections.ensure_ready = lambda: None
-    projections.initial_validation_failed = False
     return MessageAnalysisFollower(world.messages, projections, lambda account: world.admitted, lambda: world.now)
 
 
@@ -1386,7 +1385,7 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
     deletions = DerivedDeletionService(operations, project_committed=None,
                                        reconcile_findings=analytics_runtime.reconcile_findings_erasure)
     monkeypatch.setattr(main.app, "state", SimpleNamespace())
-    for name, value_of_name in dict(value=None, failed=False, storage_state=None, needs_restart=None).items():
+    for name, value_of_name in dict(value=None, failed=False, storage_state=None).items():
         monkeypatch.setattr(main.analytics_source, name, value_of_name)
     monkeypatch.setattr(main.canonical_store, "value", world.history)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: configured)

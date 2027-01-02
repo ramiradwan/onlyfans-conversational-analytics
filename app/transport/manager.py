@@ -20,7 +20,9 @@ from uuid import UUID, uuid4
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
+from app.core import failure_report
 from app.core.config import settings
+from app.core.repeats import QUIET_SECONDS
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import BRAIN_TO_AGENT_ADAPTER, BRAIN_TO_BRIDGE_ADAPTER
 from app.services.agent_configuration import (
@@ -68,7 +70,7 @@ LEASE_EXPIRED_CLOSE_CODE = 4001
 PRESENCE_TTL_SECONDS = 120
 # Failed work on the inbox is repeated and told to the pages like their own failed reads (resultRead.ts).
 PROJECTION_RETRY_SECONDS, PROJECTION_RETRY_LIMIT_SECONDS = 2, 30
-PROJECTION_FAILURE_QUIET_SECONDS = 12
+PROJECTION_FAILURE_QUIET_SECONDS = QUIET_SECONDS
 
 
 def utc_now() -> datetime:
@@ -245,7 +247,7 @@ class FailedProjection:
             self.repeat.cancel()
 
     def lasts(self) -> bool:
-        return self.damaged or time.monotonic() - self.since >= PROJECTION_FAILURE_QUIET_SECONDS
+        return time.monotonic() - self.since >= PROJECTION_FAILURE_QUIET_SECONDS
 
 
 @dataclass(slots=True)
@@ -1162,7 +1164,7 @@ class InMemoryTransportManager:
                 with suppress(Exception):
                     await self.broadcast_system_state(account_id)
             if damaged:
-                logger.exception("[PROJECTION] The inbox file is damaged")
+                failure_report.end("inbox", "inbox_damaged", error)
                 raise ProjectionDamaged("projection_damaged") from error
             raise
 
@@ -1669,7 +1671,7 @@ class InMemoryTransportManager:
         )
         if failing:
             readiness = "unavailable"
-            detail = "projection_damaged" if failure.damaged else "projection_failed"
+            detail = "projection_failed"
         elif up_to_date:
             readiness = "ready"
             detail = "Coverage, projection, live freshness, and settings are aligned"

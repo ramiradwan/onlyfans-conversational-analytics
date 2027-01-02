@@ -11,8 +11,8 @@ import { FindingsClientError } from '../../analytics/findingsClient';
 import type { FindingsPublication } from '../../analytics/findingsPublication';
 import { useResultsConnection } from '../../hooks/useInterrupted';
 import { useReportExpiry } from '../../hooks/useReportExpiry';
-import { useReportReset, useResultLayout, useRetrying, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
-import { failureWords } from '../../services/startupCopy';
+import { useReportReset, useResultLayout, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
+import { failureTitle } from '../../services/startupCopy';
 import { readiness as startupReadiness, resultVersion } from '../../services/startupReadiness';
 import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { recoveryOf, ResultRead } from '../../store/resultRead';
@@ -32,7 +32,7 @@ const unavailable = {
   participant_unavailable: { title: 'The fan in this conversation couldn’t be identified.' },
   no_saved_sources: { title: 'No messages are saved for this conversation.' },
   assessment_incomplete: { title: 'Some of this fan’s messages haven’t been checked.' },
-  task_not_declared: { title: failureWords({ missing: 'subjects', recovery: 'none' }).title },
+  task_not_declared: { title: failureTitle({ missing: 'subjects', recovery: 'none' }) },
   not_prepared: { title: 'Subjects aren’t ready yet.' },
   capacity: { title: 'There wasn’t enough space to save the subjects.' },
 };
@@ -83,7 +83,6 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
 
   const findings = useStartupState('findings');
   const closed = useStartupState('fan') === 'unavailable';
-  const retrying = useRetrying();
   // A removal can take minutes, and the read is refused until it is over.
   const failure = unprepared ? publicationFailure : error?.recovery === 'repeats' && findings === 'starting' ? null : error;
   const waiting = !report && !absent && !failure;
@@ -339,7 +338,7 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
   const note = reason && !unfinished ? unavailable[reason === 'no_saved_sources' && hasMessages ? 'not_prepared' : reason] : null;
   const reading = !note && total !== null && report ? { read: total - report.reading.unread, total } : null;
   const atLeast = report !== null && !isExact(report.reading, total);
-  const problem = closed ? { missing: 'subjects' as const, recovery: retrying ? 'repeats' as const : 'restart' as const }
+  const problem = closed ? { missing: 'subjects' as const, recovery: 'repeats' as const }
     : failure ? { missing: 'subjects' as const, ...failure }
       : unprepared && connection === 'failed' ? { missing: 'subjects' as const, recovery: 'invalid' as const } : null;
   const trouble = (closed || !report) && Boolean(problem);

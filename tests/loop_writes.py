@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The functions that still do it, by the reason why each group can. Take out a name when its change moves to a thread.
 REMAINING = {
     "It runs before the program answers its first request.": {
-        "app/main.py:_start_durable_history",
+        "app/main.py:_start_durable_history.<locals>.open_inbox",
         "app/main.py:startup_event",
         "app/transport/manager.py:InMemoryTransportManager.start",
     },

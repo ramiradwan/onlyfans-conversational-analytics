@@ -592,10 +592,9 @@ async def test_a_start_opens_the_inbox_first_and_analytics_after_a_complete_swee
     monkeypatch.setattr(main.app, "state", State())
     monkeypatch.setattr(bootstrap, "transport_manager", bootstrap._TransportReference())
     for gate in (main.canonical_store, main.bridge_store, main.analytics_source):
-        for name, value in dict(value=None, failed=False, storage_state=None, needs_restart=None, account_fenced=None).items():
+        for name, value in dict(value=None, failed=False, storage_state=None, account_fenced=None).items():
             monkeypatch.setattr(gate, name, value)
-    projections = SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready",
-                                  initial_validation_failed=False)
+    projections = SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready")
     rows = SimpleNamespace(projections=projections, start=Mock())
     runtime = SimpleNamespace(scheduler=None, rows=rows, questions=SimpleNamespace(report_clock=lambda: three.now),
                               dependencies=None, findings=None)

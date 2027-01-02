@@ -451,8 +451,6 @@ class StartupPayload(RemovalsPayload):
     findings: Literal["ready", "starting", "unavailable"]
     # Left out while only a question to the store tells it. A page keeps the state it knew.
     analytics: Literal["ready", "starting", "unavailable"] | None = Field(default=None, exclude_if=lambda value: value is None)
-    # Analytics or the report is unavailable, and the program tries again by itself.
-    retrying: bool = Field(default=False, exclude_if=lambda value: not value)
     # The startup work that a starting store waits for, by the name `startup_step` was given. A page shows
     # the names it has words for.
     steps: dict[Literal["inbox", "findings", "analytics"], NonEmptyString] = Field(

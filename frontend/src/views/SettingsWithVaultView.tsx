@@ -8,7 +8,7 @@ import { CommercialActivationControls } from '../components/CommercialActivation
 import { CompanionPairingControls } from '../components/CompanionPairingControls';
 import { CreatorVaultControls } from '../components/CreatorVaultControls';
 import { NlpDependencyControls } from '../components/NlpDependencyControls';
-import { Missing, ReadSign, RestartExplained } from '../components/ui/Missing';
+import { Missing, ReadSign } from '../components/ui/Missing';
 import { ReadShape } from '../components/ui/ReadShape';
 import { ReservedSection } from '../components/ui/ReservedRegion';
 import { SETTINGS_SECTION_INDENT } from '../components/ui/SettingsSection';
@@ -23,7 +23,7 @@ import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import type { TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { bridgeTransportStore } from '../store/transportStore';
 import { componentTokens, effectTokens, ringRoom } from '../theme';
-import { browserSummary, extensionConnection, preparationRecovery } from '../utils/statusCopy';
+import { browserSummary, extensionConnection } from '../utils/statusCopy';
 
 const SettingsSurface = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.paper,
@@ -198,11 +198,7 @@ export default function SettingsWithVaultView({
     ? transport.agent : null;
   const extensionSummary = transport.connection === 'connected' ? browserSummary(extensionConnection(agent), agent?.browser ?? null) : null;
 
-  const preparation = preparationRecovery(transport.system);
-  const inbox = asFailure(useStartupMessage('inbox')) ?? (preparation === 'restart' ? {
-    missing: 'inbox' as const, recovery: preparation, answer: 'projection_damaged',
-    since: transport.system && Date.parse(transport.system.updated_at) || undefined,
-  } : null);
+  const inbox = asFailure(useStartupMessage('inbox'));
   usePageStatus(inbox ? quiet : null);
   const sectionHint = (id: SettingsSectionId): string | null => {
     if (id === 'browser-extension') return attentionHint(extensionSummary);
@@ -232,7 +228,6 @@ export default function SettingsWithVaultView({
           {inbox && <Missing failure={inbox}><ReadShape kind="text" width="60%" /></Missing>}
         </Box>
 
-        <RestartExplained.Provider value={inbox?.recovery === 'restart'}>
         {/* A horizontal jump strip on narrow viewports (< md). It scrolls with the page, so nothing above the
             sections moves while they change. */}
         <Box
@@ -418,7 +413,6 @@ export default function SettingsWithVaultView({
             </Stack>
           </Stack>
         </Box>
-        </RestartExplained.Provider>
       </Stack>
     </Box>
   );
