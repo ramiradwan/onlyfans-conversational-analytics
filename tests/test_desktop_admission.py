@@ -53,6 +53,22 @@ def test_browser_return_checks_current_presentation_without_retiring_its_task(se
         assert client.post(path, json=body, headers=headers).json() == {"current": False}
 
 
+def test_a_link_of_another_setup_is_refused_and_the_saved_setup_still_opens(setup):
+    admissions, clock = setup
+    saved = str(uuid4())
+    with admissions.authentication.database.transaction() as connection:
+        connection.execute("INSERT INTO desktop_setup_journeys (journey_id,revision,created_at) VALUES (?,0,?)",
+                           (saved, clock[0].timestamp()))
+    app = FastAPI()
+    app.include_router(admission_router(admissions, launcher_token="x" * 32))
+    headers = {"Authorization": "Desktop " + "x" * 32}
+    with TestClient(app, base_url=ORIGIN) as client:
+        path = "/api/v1/desktop/entry"
+        assert client.post(path, json={"journey_id": str(uuid4())}, headers=headers).status_code == 409
+        opened = client.post(path, json={"journey_id": None}, headers=headers)
+    assert admissions.consume(opened.json()["entry_code"], role="desktop").journey_id == saved
+
+
 def test_native_refresh_replaces_expired_presentation_without_extending_accepted_task(setup):
     admissions, clock = setup
     native = desktop(admissions)

@@ -6,6 +6,8 @@ mod bootstrap;
 mod deployment;
 #[path = "../src/policy.rs"]
 mod policy;
+#[path = "../src/recovery.rs"]
+mod recovery;
 #[path = "../src/windows.rs"]
 mod windows;
 use std::{
@@ -816,14 +818,16 @@ fn frozen_invalid_retained_authority_never_becomes_first_run() {
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut frames = Vec::new();
+        let (mut frames, mut reports) = (Vec::new(), Vec::new());
         loop {
             let (bytes, _) = child.bootstrap_bytes().unwrap();
             frames.extend_from_slice(&bytes);
+            reports.extend(child.reports().unwrap());
             assert!(windows::listeners().unwrap().is_empty());
             if let Some(exit) = child.exit_code().unwrap() {
                 assert_eq!(exit, 78, "refusal did not use the controlled process exit");
                 frames.extend_from_slice(&child.bootstrap_bytes().unwrap().0);
+                reports.extend(child.reports().unwrap());
                 break;
             }
             assert!(
@@ -834,7 +838,9 @@ fn frozen_invalid_retained_authority_never_becomes_first_run() {
         }
         assert!(child.stop());
         let status = String::from_utf8(frames).unwrap();
-        assert!(status.contains("\"phase\":\"recovery-required\""));
+        let reasons: Vec<_> = reports.iter().filter(|report| report.ends).collect();
+        assert_eq!(reasons.len(), 1, "the program gives one reason for its end");
+        assert!(!status.contains("ofca-failure/v1"));
         assert!(!status.contains("ready-to-check-listener"));
         assert_eq!(std::fs::read(data.0.join("auth.sqlite3")).unwrap(), before);
         assert!(!data.0.join("runtime.env").exists());
@@ -1195,13 +1201,9 @@ fn socket_first_shutdown_requires_actual_exit_and_refuses_timeout_or_quit() {
             .wait_for_exit(timeout, &AtomicBool::new(quitting))
             .unwrap();
         assert_eq!(result, expected);
-        let mut restart = policy::RestartPolicy::default();
-        if quitting {
-            restart.quit();
-        }
         assert_eq!(
-            result.is_some_and(|exit| restart.should_restart(exit, true)),
-            expected == Some(75)
+            result.and_then(|exit| recovery::ended(exit, true).ok()),
+            (expected == Some(75)).then_some(recovery::End::Configured)
         );
         child.stop();
     }

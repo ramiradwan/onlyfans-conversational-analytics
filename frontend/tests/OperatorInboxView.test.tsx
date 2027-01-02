@@ -2084,10 +2084,9 @@ it.each(['fatal', 'unavailable'])('prioritizes %s over startup and moves focus o
 });
 
 it.each([
-  ['damaged', 'realtime', 'projection_damaged'],
   ['refused', 'realtime', null],
   ['failing', 'resyncing', 'projection_failed'],
-] as const)('says what a %s inbox means for the list', async (name, processing_mode, detail) => {
+] as const)('says what a %s inbox means for the list', async (_name, processing_mode, detail) => {
   const store = createBridgeTransportStore();
   store.bindAccount(ACCOUNT_ID);
   store.setConnection('connected');
@@ -2102,7 +2101,6 @@ it.each([
   act(() => store.setSystem({ ...system, readiness: 'unavailable' }));
   expect(pageStatus()).toEqual(emptyHeader);
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-  expect(screen.queryAllByText(/Quit the app/)).toHaveLength(name === 'damaged' ? 1 : 0);
   if (!detail) {
     expect(screen.queryByRole('button', { name: /Conversation with Example/ })).toBeNull();
     expect(document.activeElement!.contains(screen.getByText('Conversations aren’t available for this account.'))).toBe(true);
@@ -2416,19 +2414,17 @@ it('clears an open subject when the next read of the list is refused', async () 
   } finally { f.dispose(); }
 });
 
-it.each([[undefined, 'Quit the app from its icon next to the clock, then open it again.'], [true, null]] as const)(
-  'asks for a restart on the fan card only when the program does not try again, retrying %s', async (retrying, words) => {
-    const f = await reviewedSubjectsFixture();
-    vi.stubGlobal('fetch', async () => Response.json(f.saved));
-    const stop = startWith({ findings: 'unavailable', retrying });
-    try {
-      renderInbox(f.store, apiFor({ alice: page('alice', []) }), true);
-    if (words) expect(await screen.findByText(words)).toBeTruthy();
-    else expect(await screen.findByRole('button', { name: /Subjects couldn’t load/ })).toBeTruthy();
-      act(() => stop.push({ retrying: undefined }));
+it('says on the fan card that the subjects couldn’t load while the program opens them again', async () => {
+  const f = await reviewedSubjectsFixture();
+  vi.stubGlobal('fetch', async () => Response.json(f.saved));
+  const stop = startWith({ findings: 'unavailable' });
+  try {
+    renderInbox(f.store, apiFor({ alice: page('alice', []) }), true);
+    expect(await screen.findByRole('button', { name: /Subjects couldn’t load/ })).toBeTruthy();
+    act(() => stop.push());
     expect(screen.queryByRole('button', { name: /Subjects couldn’t load/ })).toBeNull();
-    } finally { stop(); f.dispose(); }
-  });
+  } finally { stop(); f.dispose(); }
+});
 
 it('names the fan’s subjects, not a report, and keeps trying by itself when the card can’t open them', async () => {
   const f = await reviewedSubjectsFixture();

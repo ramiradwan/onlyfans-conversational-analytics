@@ -1,9 +1,8 @@
 import { currentCheck } from './dataReadiness';
 import type { MissingPart } from './failure';
-import type { preparationRecovery } from './statusCopy';
 import { formatTimestamp } from '../components/inbox/inboxModel';
 import type { CatchupFreshness } from '../protocol';
-import { failureWords, quitAndOpen, readLabel, readTitle } from '../services/startupCopy';
+import { failureTitle, readLabel, readTitle } from '../services/startupCopy';
 import type { BridgeConnectionState } from '../store/transportStore';
 
 export interface FreshnessPresentation {
@@ -23,8 +22,8 @@ export interface FreshnessInput {
   interrupted?: boolean;
   /** Nothing has come from the program yet. */
   first?: boolean;
-  /** Why the app couldn’t prepare the inbox. */
-  preparation?: Exclude<ReturnType<typeof preparationRecovery>, 'repeats'>;
+  /** The app couldn’t open the inbox, or doesn’t prepare it. */
+  preparation?: keyof typeof unprepared | null;
   snapshotUsable: boolean;
   now: Date;
   timeZone: string;
@@ -57,10 +56,10 @@ const paused: Record<string, FreshnessPresentation> = {
 };
 export const collectionRestriction = (reason: 'capture_off' | 'user_paused'): FreshnessPresentation => paused[reason]!;
 const unknown: FreshnessPresentation = { label: 'Catching up', title: 'Catching up', sentence: 'New messages appear here as the app catches up.', icon: 'ring', tone: 'unknown' };
-const unprepared: Record<NonNullable<FreshnessInput['preparation']>, FreshnessPresentation> = {
-  restart: { label: readLabel('conversations'), title: readTitle('conversations'), sentence: quitAndOpen, icon: 'dot', tone: 'attention' },
-  none: { label: 'Conversations unavailable', title: failureWords({ missing: 'conversations', recovery: 'none' }).title, sentence: '', icon: 'none', tone: 'unknown' },
-};
+const unprepared = {
+  closed: { label: readLabel('conversations'), title: readTitle('conversations'), sentence: '', icon: 'dot', tone: 'attention' },
+  none: { label: 'Conversations unavailable', title: failureTitle({ missing: 'conversations', recovery: 'none' }), sentence: '', icon: 'none', tone: 'unknown' },
+} satisfies Record<string, FreshnessPresentation>;
 /** A header without a status. Its region keeps the size. */
 export const noStatus: FreshnessPresentation = { label: '', title: '', sentence: '', icon: 'ring', tone: 'unknown' };
 // Only a connection failure belongs here. A page reports its own missing results.

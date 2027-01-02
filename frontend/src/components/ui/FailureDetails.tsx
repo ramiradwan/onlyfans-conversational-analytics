@@ -1,10 +1,10 @@
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import { Box, Button, Typography } from '@mui/material';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useState } from 'react';
 
 import { VisuallyHidden } from './VisuallyHidden';
+import { desktopDetails } from '../../services/desktopWindow';
 import { causeOf } from '../../services/startupCopy';
-import { bridgeTransportStore } from '../../store/transportStore';
 import type { MissingPart } from '../../utils/failure';
 import { formatTimestamp } from '../inbox/inboxModel';
 
@@ -13,8 +13,8 @@ const pages: Partial<Record<string, string>> = { '': 'Dashboard', inbox: 'Inbox'
 const utc = (time: number) => `${new Date(time).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 /** What is known about something that isn't here: for the creator to read, and to copy for a search or a report. */
-export function FailureDetails({ title, missing }: { title: string; missing: MissingPart }) {
-  const { next, answer, part } = missing;
+export function FailureDetails({ title, missing }: { title?: string; missing: MissingPart }) {
+  const { next, answer, part, raised } = missing;
   const [opened] = useState(Date.now);
   const since = missing.since != null && Number.isFinite(missing.since) ? missing.since : opened;
   const [now, setNow] = useState(Date.now);
@@ -23,8 +23,14 @@ export function FailureDetails({ title, missing }: { title: string; missing: Mis
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [next]);
-  const reported = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().session?.server_version);
-  const version = reported && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(reported) ? reported : null;
+  // The version that Windows shows, and the last failures of the app. Only its own window has them.
+  const [app, setApp] = useState<Awaited<ReturnType<typeof desktopDetails>>>(null);
+  useEffect(() => {
+    let shown = true;
+    void desktopDetails().then(details => { if (shown) setApp(details); });
+    return () => { shown = false; };
+  }, []);
+  const entries = app?.entries ?? [];
   const { code, cause } = causeOf(answer);
   const where = [...new Set([pages[location.pathname.split('/')[1]!], part])].filter(Boolean).join(', ');
   const seconds = next ? Math.ceil((next - now) / 1000) : 0;
@@ -37,8 +43,8 @@ export function FailureDetails({ title, missing }: { title: string; missing: Mis
     return () => clearTimeout(timer);
   }, [copied]);
   const copy = async () => {
-    const text = [`Conversation Analytics: ${code}`, cause, where && `Where: ${where}`, `Since: ${utc(since)}`,
-      `Copied: ${utc(Date.now())}`, version && `Version: ${version}`].filter(Boolean).join('\n');
+    const text = [`Conversation Analytics: ${[code, raised].filter(Boolean).join(' ')}`, cause, where && `Where: ${where}`, `Since: ${utc(since)}`,
+      `Copied: ${utc(Date.now())}`, app && `Version: ${app.version}`, ...(entries.length ? ['Last entries:', ...entries] : [])].filter(Boolean).join('\n');
     try {
       await navigator.clipboard.writeText(text);
       setCopied('done');
@@ -47,12 +53,12 @@ export function FailureDetails({ title, missing }: { title: string; missing: Mis
 
   return <>
     <Box>
-      <Typography variant="subtitle2">{title}</Typography>
+      {title && <Typography variant="subtitle2">{title}</Typography>}
       <Typography variant="body2" sx={{ color: 'text.secondary' }}>{cause}{due}</Typography>
     </Box>
     <Box sx={{ display: 'flex', alignItems: 'center', gap: .5, mt: 1.5, pt: 0.5, borderTop: 1, borderColor: 'divider' }}>
       <Typography variant="caption" sx={{ flex: 1, color: 'text.secondary', overflowWrap: 'anywhere' }}>
-        {[code, when].join(' · ')}
+        {[code, when, ...(app ? ['version ' + app.version] : [])].join(' · ')}
       </Typography>
       {(!copied || copied === 'done') && <Button aria-label={copied ? 'Copied' : 'Copy details'} size="small"
         sx={{ display: 'inline-grid', minHeight: 44, minWidth: 56, px: 0, '& > span': { gridArea: '1 / 1' } }} onClick={() => void copy()}>
@@ -62,6 +68,8 @@ export function FailureDetails({ title, missing }: { title: string; missing: Mis
         <Box component="span" sx={{ visibility: copied ? undefined : 'hidden' }}>Copied</Box>
       </Button>}
     </Box>
+    {entries.length > 0 && <Typography component="pre" variant="caption" tabIndex={0}
+      sx={{ m: 0, mb: 1.5, maxHeight: 120, overflowY: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: 'text.secondary' }}>{entries.join('\n')}</Typography>}
     {copied && copied !== 'done' &&
       <Typography component="pre" variant="body2" tabIndex={0} ref={selectText}
         sx={{ m: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{copied.refused}</Typography>}

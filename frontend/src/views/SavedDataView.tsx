@@ -82,9 +82,8 @@ async function readSaved(path: string, signal: AbortSignal, csrf: string, status
     if (!failure) throw new Locked();
     void response.body?.cancel().catch(() => undefined);
     if (beforeDelete && failure === 'unavailable') throw new InboxCommandRefused(failure);
-    const retrying = response.headers.has('Retry-After') && failure === 'unavailable';
     const missing = analytics ? 'analytics' : 'inbox';
-    status(failure === 'starting' ? startingLine[missing] : { missing, recovery: analytics && retrying ? 'repeats' : 'restart', since: Date.now(), answer: '503' });
+    status(failure === 'starting' ? startingLine[missing] : { missing, recovery: 'repeats', since: Date.now(), answer: '503' });
     await new Promise<void>(resolve => {
       void next.stores.promise.then(resolve);
       if (failure === 'unavailable') void next.access.promise.then(resolve);

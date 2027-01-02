@@ -3,7 +3,10 @@ use url::Url;
 
 pub const PORT: u16 = 17871;
 pub const ORIGIN: &str = "http://bridge.localhost:17871";
+/// Setup is complete, and the program asks for its configured start.
 pub const RECONFIGURE_EXIT: u32 = 75;
+pub const START_PAGE: &str = "http://tauri.localhost/index.html";
+pub const FAILURE_PAGE: &str = "http://tauri.localhost/unavailable.html";
 
 /// Owning the backend makes revocation precede its potentially blocking Drop.
 pub struct AdmissionLease<'a, T> {
@@ -69,7 +72,7 @@ pub fn local_document(url: &Url) -> bool {
 }
 
 pub fn unlock_view(document: &Url) -> Option<Url> {
-    if !local_document(document) || document.path().starts_with("/onboarding") {
+    if !app_page(document) {
         return None;
     }
     let mut target = document.clone();
@@ -87,27 +90,15 @@ pub fn shell_document(url: &Url) -> bool {
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
-        && matches!(
-            url.path(),
-            "/" | "/index.html" | "/unavailable.html" | "/data-recovery.html"
-        )
+        && matches!(url.path(), "/" | "/index.html" | "/unavailable.html")
 }
 
-pub fn failure_document(reason: &str) -> &'static str {
-    match reason {
-        "child_recovery_required" => "http://tauri.localhost/data-recovery.html",
-        _ => "http://tauri.localhost/unavailable.html",
-    }
+/// A page of the app itself, not one of setup.
+pub fn app_page(url: &Url) -> bool {
+    local_document(url) && !url.path().starts_with("/onboarding")
 }
 
-pub fn retained_recovery_document(url: &Url) -> bool {
-    url.as_str() == failure_document("child_recovery_required")
-}
-
-pub fn startup_navigation(url: &Url, admitted: bool, retained_recovery: bool) -> bool {
-    if retained_recovery_document(url) {
-        return retained_recovery && !admitted;
-    }
+pub fn startup_navigation(url: &Url, admitted: bool) -> bool {
     shell_document(url) || (admitted && local_document(url))
 }
 
@@ -257,25 +248,6 @@ pub fn verify_listener(
             Ok(true)
         }
         _ => Err("port_conflict"),
-    }
-}
-
-#[derive(Default)]
-pub struct RestartPolicy {
-    reconfigured: bool,
-    quitting: bool,
-}
-impl RestartPolicy {
-    pub fn quit(&mut self) {
-        self.quitting = true;
-    }
-    pub fn should_restart(&mut self, code: u32, configured: bool) -> bool {
-        if !self.quitting && !self.reconfigured && code == RECONFIGURE_EXIT && configured {
-            self.reconfigured = true;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -480,12 +452,7 @@ mod tests {
     }
     #[test]
     fn window_controls_require_own_shell_or_live_local_admission() {
-        for path in [
-            "/",
-            "/index.html",
-            "/unavailable.html",
-            "/data-recovery.html",
-        ] {
+        for path in ["/", "/index.html", "/unavailable.html"] {
             let url = Url::parse(&format!("http://tauri.localhost{path}")).unwrap();
             assert!(window_controls("main", &url, false, false));
             assert!(!window_controls("other", &url, true, false));
@@ -496,7 +463,7 @@ mod tests {
         assert!(!window_controls("main", &local, false, false));
         for denied in [
             "http://tauri.localhost/unavailable.html?redirect=x",
-            "http://tauri.localhost/data-recovery.html?redirect=x",
+            "http://tauri.localhost/index.html#x",
             "http://tauri.localhost/other.html",
             "http://tauri.localhost:17871/",
             "http://user@tauri.localhost/",
@@ -514,56 +481,34 @@ mod tests {
     }
 
     #[test]
-    fn recovery_guidance_is_a_fixed_unadmitted_shell_document() {
-        let recovery = Url::parse(failure_document("child_recovery_required")).unwrap();
-        assert_eq!(recovery.path(), "/data-recovery.html");
-        assert!(window_controls("main", &recovery, false, false));
-        assert!(!local_document(&recovery));
-        assert!(!window_controls("other", &recovery, false, false));
-        for reason in [
-            "child_start_failed",
-            "servicing_failed",
-            "port_conflict",
-            "http://attacker.example/",
-            "",
+    fn the_shells_own_pages_need_no_admission_and_the_apps_pages_do() {
+        let app = Url::parse(ORIGIN).unwrap();
+        for shell in [START_PAGE, FAILURE_PAGE] {
+            let shell = Url::parse(shell).unwrap();
+            assert!(shell_document(&shell) && !local_document(&shell));
+            assert!(startup_navigation(&shell, false));
+        }
+        assert!(!startup_navigation(&app, false));
+        assert!(startup_navigation(&app, true));
+        let other = Url::parse("http://tauri.localhost/unavailable.html?unexpected=1").unwrap();
+        assert!(!startup_navigation(&other, true));
+    }
+
+    #[test]
+    fn a_page_of_setup_is_not_a_page_of_the_app() {
+        for (path, app) in [
+            ("/", true),
+            ("/inbox?chat=1#last", true),
+            ("/settings", true),
+            ("/onboarding", false),
+            ("/onboarding/account", false),
+            ("/unknown", false),
         ] {
             assert_eq!(
-                failure_document(reason),
-                "http://tauri.localhost/unavailable.html"
+                app_page(&Url::parse(&format!("{ORIGIN}{path}")).unwrap()),
+                app,
+                "{path}"
             );
         }
-    }
-
-    #[test]
-    fn retained_recovery_navigation_needs_the_closed_startup_owner() {
-        let recovery = Url::parse(failure_document("child_recovery_required")).unwrap();
-        let waiting = Url::parse("http://tauri.localhost/index.html").unwrap();
-        let unavailable = Url::parse(failure_document("servicing_failed")).unwrap();
-        let protected = Url::parse(ORIGIN).unwrap();
-        let malformed =
-            Url::parse("http://tauri.localhost/data-recovery.html?unexpected=1").unwrap();
-        assert!(!startup_navigation(&recovery, false, false));
-        assert!(!startup_navigation(&recovery, true, false));
-        assert!(!startup_navigation(&recovery, true, true));
-        assert!(startup_navigation(&recovery, false, true));
-        assert!(!startup_navigation(&malformed, false, true));
-        for shell in [waiting, unavailable] {
-            assert!(startup_navigation(&shell, false, false));
-            assert!(startup_navigation(&shell, false, true));
-        }
-        assert!(!startup_navigation(&protected, false, true));
-        assert!(startup_navigation(&protected, true, false));
-    }
-
-    #[test]
-    fn only_one_completed_configuration_restart_is_allowed() {
-        let mut policy = RestartPolicy::default();
-        assert!(!policy.should_restart(1, true));
-        assert!(!policy.should_restart(75, false));
-        assert!(policy.should_restart(75, true));
-        assert!(!policy.should_restart(75, true));
-        let mut quitting = RestartPolicy::default();
-        quitting.quit();
-        assert!(!quitting.should_restart(75, true));
     }
 }

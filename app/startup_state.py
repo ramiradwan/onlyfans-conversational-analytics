@@ -15,7 +15,6 @@ class StartupState:
     inbox: StartupStoreState
     findings: StartupStoreState
     analytics: StartupStoreState
-    retrying: bool | None
     steps: dict[str, str] | None
     removals: int = 0
     removed_since: int | None = None
@@ -52,8 +51,7 @@ class _Account(Listeners):
             self.state = None
             return
         states["analytics"] = analytics
-        state = StartupState(**states, **named, steps=startup_steps(states) or None,
-                             retrying=analytics == "unavailable" and findings.retrying or None)
+        state = StartupState(**states, **named, steps=startup_steps(states) or None)
         if state != self.state:
             self.state = state
             self.tell()

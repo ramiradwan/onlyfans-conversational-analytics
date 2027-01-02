@@ -41,10 +41,12 @@ from app.bootstrap import (
     StartupStoreState, StoreUnavailable, analytics_source, bridge_store, canonical_store,
     history_source as checked_history_source, new_transport, transport_manager,
 )
+from app.core import failure_report
 from app.core.broadcast import broadcast
 from app.core.config import settings
 from app.core.customer_release import resolve_hosted_api_origin
 from app.core.readiness import STORES, startup_step
+from app.core.repeats import Repeats
 from app.core.resource_paths import resource_path
 from app.core.trusted_extensions import trusted_extensions
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
@@ -69,6 +71,7 @@ from app.security.grant_refresh import (
 )
 from app.security.installation_key import (
     InstallationKeyAuthority,
+    InstallationKeyPolicyError,
     InstallationKeyUnavailable,
     WindowsCNGInstallationKeyProvider,
 )
@@ -217,20 +220,41 @@ def initialize_installation_key() -> InstallationKeyReference:
     return reference
 
 
-def activate_runtime() -> None:
-    """Ready the installation key, then evaluate the activation conditions.
+def _installation_key_ready() -> bool:
+    if settings.websocket_auth_mode == "local_session":
+        try:
+            initialize_installation_key()
+        except InstallationKeyUnavailable as error:
+            failure_report.report("activation", "installation_key_unavailable", error)
+            return False
+    return True
+
+
+def activate_runtime() -> bool:
+    """Ready the installation key, then evaluate the activation conditions. Return whether to ask for the key again.
 
     An installation whose key provider is unavailable still starts and serves
     the bounded loopback provisioning surface without activating. An
     installation-key policy refusal stops startup.
     """
-    if settings.websocket_auth_mode == "local_session":
-        try:
-            initialize_installation_key()
-        except InstallationKeyUnavailable:
-            logger.warning(
-                "activation_event reason_code=installation_key_unavailable"
-            )
+    ready = _installation_key_ready()
+    _evaluate_activation()
+    return not ready
+
+
+async def _activate_later(cancel: Event) -> None:
+    """Ask for the installation key again until it is ready."""
+    repeats = Repeats()
+    try:
+        while not await asyncio.to_thread(cancel.wait, repeats.failed()):
+            if await asyncio.to_thread(_installation_key_ready):
+                await asyncio.to_thread(_evaluate_activation)
+                return
+    except InstallationKeyPolicyError as error:
+        failure_report.end("activation", "program_failed", error)
+
+
+def _evaluate_activation() -> None:
     decision = record_activation(evaluate_runtime_activation())
     if decision.production and not decision.activated:
         logger.warning(
@@ -365,66 +389,102 @@ async def _start_signing_parameter_service():
         logger.error("startup_store_event store=signing_parameters status=error")
 
 
-async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, first_sweep):
-    from app.analytics.errors import ProjectionStorageUnavailable
-    from app.persistence import sqlite_api
-    from app.persistence.database import SQLiteConfigurationError
+async def _repeated(cancel: Event, part: str, code: str, attempt, *stores, ends=lambda error: False) -> bool:
+    """Repeat a failed attempt with growing pauses, and mark the stores while its failure lasts.
 
-    if analytics_source.failed:
-        return
-    try:
-        while not cancel.is_set():
-            try:
-                await _check_retained_store("analytics-projections.sqlite3")
+    Return whether an attempt succeeded. Cancellation ends the attempts, and so does an error that ends the program.
+    """
+    repeats, marked = Repeats(), False
+    while not cancel.is_set():
+        try:
+            await attempt()
+        except Exception as error:
+            if cancel.is_set():
                 break
-            except (OSError, sqlite_api.OperationalError, SQLiteConfigurationError):
-                await asyncio.sleep(.2)
+            ended = _state_changed(part, error) or ends(error)
+            if not ended:
+                failure_report.report(part, code, error)
+            pause = repeats.failed()
+            if ended or repeats.lasts:
+                marked = True
+                for store in stores:
+                    store.failed = True
+            if ended:
+                break
+            await asyncio.to_thread(cancel.wait, pause)
         else:
-            return
+            # The mark of another attempt that still fails stays.
+            for store in stores if marked else ():
+                store.failed = False
+            return True
+    return False
+
+
+async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, first_sweep):
+    owner = runtime = None
+
+    async def check():
+        await _check_retained_store("analytics-projections.sqlite3")
+
+    async def prepare():
+        nonlocal owner
         owner = await asyncio.to_thread(_analytics_runtime)
-        await asyncio.to_thread(prepare_optional_analytics)
-        await start_optional_dependencies()
+
+    def storage_state():
+        state = runtime.rows.projections.startup_readiness()
+        if state == "ready":
+            state = first_sweep.state
+        if state != "ready" or owner.startup_services_bound(runtime):
+            return state
+        services = (runtime.dependencies, runtime.findings)
+        return "unavailable" if any(service is not None and service.failing for service in services) else "starting"
+
+    async def start():
+        nonlocal runtime
         runtime = configure_analytics_runtime()
-        projections = runtime.rows.projections
-
-        def storage_state():
-            state = projections.startup_readiness()
-            if state == "ready":
-                state = first_sweep.state
-            if state != "ready" or owner.startup_services_bound(runtime):
-                return state
-            return "unavailable" if services_failed() else "starting"
-
-        def services_failed():
-            services = (runtime.dependencies, runtime.findings)
-            return any(service is not None and not service.bound and service.failure for service in services)
-
-        analytics_source.storage_state = storage_state
-        analytics_source.needs_restart = lambda: projections.initial_validation_failed or services_failed()
         app.state.report_clock = runtime.questions.report_clock
         app.state.analytics_scheduler = runtime.scheduler
-        while not cancel.is_set():
-            try:
-                await asyncio.to_thread(projections.ensure_ready)
-                storage_ready.set()
-                # A pending deletion waits for the removal of its rows, not for the sweep.
-                runtime.rows.start(analyze=False)
-                # Analytics reads every message, so what was due at the start is removed first.
-                while first_sweep.state != "ready":
-                    if cancel.is_set():
-                        return
-                    await asyncio.sleep(.05)
-                await owner.start_default_analytics_runtime()
-                break
-            except ProjectionStorageUnavailable:
-                if projections.initial_validation_failed:
-                    raise
-                await asyncio.sleep(.2)
+        await asyncio.to_thread(runtime.rows.projections.ensure_ready)
+        analytics_source.storage_state = storage_state
+        storage_ready.set()
+        if cancel.is_set():
+            return
+        # A pending deletion waits for the removal of its rows, not for the sweep.
+        runtime.rows.start(analyze=False)
+        # Analytics reads every message, so what was due at the start is removed first.
+        while first_sweep.state != "ready" and not cancel.is_set():
+            await asyncio.sleep(.05)
         if not cancel.is_set():
-            analytics_source.value = canonical_store.require()
-    except Exception:
-        analytics_source.failed = True
-        logger.error("startup_store_event store=analytics status=error")
+            await owner.start_default_analytics_runtime()
+
+    if not (await _repeated(cancel, "analytics", "analytics_unavailable", check, analytics_source)
+            and await _repeated(cancel, "analytics", "analytics_unavailable", prepare, analytics_source)):
+        return
+    await asyncio.to_thread(prepare_optional_analytics)
+    await start_optional_dependencies()
+    if await _repeated(cancel, "analytics", "analytics_unavailable", start, analytics_source) and not cancel.is_set():
+        analytics_source.value = canonical_store.require()
+
+
+def _state_changed(part: str, error: Exception) -> bool:
+    """End the program when a file isn't the one that this start has admitted. Only a new start admits it."""
+    from app.persistence.upgrade_lifecycle import UpgradeRecoveryRequired
+
+    if not isinstance(error, UpgradeRecoveryRequired):
+        return False
+    failure_report.end(part, str(error), error)
+    return True
+
+
+def _messages_unreadable(error: Exception) -> bool:
+    """End the program when the saved messages can't be read, so that nothing writes to them."""
+    from app.persistence import sqlite_api
+    from app.persistence.migrations import MigrationError, can_pass
+
+    if can_pass(error) or not isinstance(error, (sqlite_api.DatabaseError, MigrationError)):
+        return False
+    failure_report.end("messages", "messages_unreadable", error)
+    return True
 
 
 async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool | None = None):
@@ -434,89 +494,102 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
     from app.persistence.migrations import startup_migration_supervision
     from app.services.retention_maintenance import FirstSweep, start_default_retention_maintenance
     storage_ready, first_sweep = asyncio.Event(), FirstSweep()
+    factory = history = deletions = inbox_file = manager = None
 
-    async def open_bridge():
+    async def open_inbox_file():
+        nonlocal inbox_file
         with startup_span("startup.bridge_checks"):
             await _check_retained_store("projections.sqlite3")
-            return await asyncio.to_thread(ProjectionRepository.open_database, settings.projection_database_path)
+            inbox_file = await asyncio.to_thread(ProjectionRepository.open_database, settings.projection_database_path)
+
+    async def open_messages():
+        nonlocal factory, history, deletions
+        with startup_span("startup.canonical_gate"):
+            if history is None:
+                await _check_retained_store("canonical.sqlite3")
+                factory = await asyncio.to_thread(import_module, "app.persistence.factory")
+                history = await asyncio.to_thread(factory.open_canonical_history, settings.canonical_database_path)
+            with startup_span("startup.retention"):
+                deletions = ManagedDeletionOperations(history.database)
+                accounts = await asyncio.to_thread(deletions.fenced_accounts)
+                await asyncio.to_thread(history.database.track_deletion_fences, accounts)
+                analytics_source.account_fenced = history.database.deletion_fenced
+                bridge_store.account_fenced = history.database.projection_deletion_fenced
+
+    async def start_removals():
+        nonlocal analytics_after_bridge
+        await start_default_retention_maintenance(
+            startup_cancel=cancel.is_set,
+            first_sweep=first_sweep,
+            deletion_ready=lambda: storage_ready.is_set() and (bridge_store.value is not None or bridge_store.failed),
+        )
+        if analytics_after_bridge is None:
+            pending = await asyncio.to_thread(deletions.pending_accounts)
+            analytics_after_bridge = bool(pending) or "analytics-projections.sqlite3" in checks
+
+    async def open_inbox():
+        nonlocal manager
+        if manager is None:
+            repositories = factory.open_bridge_repositories(
+                history, settings.projection_database_path, verified_database=inbox_file,
+            )
+            manager = new_transport(repositories)
+            manager.browser_task_advertised = transport_manager.browser_task_advertised
+            app.state.history_transport = manager
+
+        def accounts_behind():
+            # An inbox that only waits for the replay of a sweep is current.
+            projection = manager.projection
+            return [account for account in projection.pending_accounts()
+                    if projection.state(account)["status"] != "current"]
+
+        behind = await asyncio.to_thread(accounts_behind)
+        with startup_step("inbox_update", "inbox") if behind else nullcontext():
+            for account in behind:
+                if cancel.is_set():
+                    return
+                try:
+                    await manager.project_committed_state(account)
+                except ProjectionDamaged:
+                    raise
+                except Exception:
+                    # It starts again by itself.
+                    pass
+        await manager.start()
+
+    async def start_analytics():
+        while analytics_after_bridge and bridge_store.value is None and not bridge_store.failed:
+            if cancel.is_set():
+                return
+            await asyncio.sleep(.05)
+        await _start_durable_analytics(cancel, storage_ready, first_sweep)
 
     checks = getattr(app.state, "retained_history_checks", {})
     retained = tuple(settings.auth_database_path.parent / name for name in checks)
     with startup_migration_supervision(cancel.is_set, retained_history=retained):
-        bridge_open = asyncio.create_task(open_bridge(), name="bridge-store-checks")
-        try:
-            with startup_span("startup.canonical_gate"):
-                await _check_retained_store("canonical.sqlite3")
-                factory = await asyncio.to_thread(import_module, "app.persistence.factory")
-                history = await asyncio.to_thread(factory.open_canonical_history, settings.canonical_database_path)
-                with startup_span("startup.retention"):
-                    deletions = ManagedDeletionOperations(history.database)
-                    accounts = await asyncio.to_thread(deletions.fenced_accounts)
-                    await asyncio.to_thread(history.database.track_deletion_fences, accounts)
-                    analytics_source.account_fenced = history.database.deletion_fenced
-                    bridge_store.account_fenced = history.database.projection_deletion_fenced
-                if cancel.is_set():
-                    await asyncio.gather(bridge_open, return_exceptions=True)
-                    return
-                canonical_store.value = history
-            await start_default_retention_maintenance(
-                startup_cancel=cancel.is_set,
-                first_sweep=first_sweep,
-                deletion_ready=lambda: storage_ready.is_set() and (bridge_store.value is not None or bridge_store.failed),
-            )
-            if analytics_after_bridge is None:
-                pending = await asyncio.to_thread(deletions.pending_accounts)
-                analytics_after_bridge = bool(pending) or "analytics-projections.sqlite3" in checks
-        except Exception:
-            canonical_store.failed = canonical_store.value is None
-            bridge_store.failed = analytics_source.failed = True
-            logger.error("startup_store_event store=%s status=error",
-                         "canonical" if canonical_store.failed else "dependent")
-            await asyncio.gather(bridge_open, return_exceptions=True)
+        inbox_checks = asyncio.create_task(
+            _repeated(cancel, "inbox", "inbox_unavailable", open_inbox_file, bridge_store), name="bridge-store-checks")
+        opened = await _repeated(cancel, "messages", "messages_unavailable", open_messages,
+                                 canonical_store, bridge_store, analytics_source, ends=_messages_unreadable)
+        if opened and not cancel.is_set():
+            canonical_store.value = history
+            failure_report.opened()
+            opened = await _repeated(cancel, "messages", "messages_unavailable", start_removals,
+                                     bridge_store, analytics_source)
+        if not opened or cancel.is_set():
+            await inbox_checks
             return
 
-        analytics = (None if analytics_after_bridge else
-                     asyncio.create_task(_start_durable_analytics(cancel, storage_ready, first_sweep), name="analytics-startup"))
+        analytics = asyncio.create_task(start_analytics(), name="analytics-startup")
         try:
             with startup_span("startup.bridge_gate"):
-                verified_database = await bridge_open
-                if cancel.is_set():
-                    return
-                repositories = factory.open_bridge_repositories(
-                    history, settings.projection_database_path, verified_database=verified_database,
-                )
-                manager = new_transport(repositories)
-                manager.browser_task_advertised = transport_manager.browser_task_advertised
-                app.state.history_transport = manager
-                def accounts_behind():
-                    # An inbox that only waits for the replay of a sweep is current.
-                    projection = manager.projection
-                    return [account for account in projection.pending_accounts()
-                            if projection.state(account)["status"] != "current"]
-
-                behind = await asyncio.to_thread(accounts_behind)
-                with startup_step("inbox_update", "inbox") if behind else nullcontext():
-                    for account in behind:
-                        if cancel.is_set():
-                            return
-                        try:
-                            await manager.project_committed_state(account)
-                        except ProjectionDamaged:
-                            raise
-                        except Exception:
-                            # It starts again by itself.
-                            pass
-                await manager.start()
-                if not cancel.is_set():
+                if (await inbox_checks
+                        and await _repeated(cancel, "inbox", "inbox_unavailable", open_inbox, bridge_store,
+                                            ends=lambda error: isinstance(error, ProjectionDamaged))
+                        and not cancel.is_set()):
                     bridge_store.value = manager
-        except Exception:
-            bridge_store.failed = True
-            logger.error("startup_store_event store=bridge status=error")
         finally:
-            if analytics is not None:
-                await analytics
-            elif not cancel.is_set():
-                await _start_durable_analytics(cancel, storage_ready, first_sweep)
+            await analytics
 
 
 @app.on_event("startup")
@@ -527,7 +600,7 @@ async def startup_event():
     disposable = settings.canonical_persistence_backend == "memory"
     if disposable:
         await start_optional_dependencies()
-    activate_runtime()
+    ask_again = activate_runtime()
     await broadcast.connect()
     keep_connections(True)
     if disposable:
@@ -555,6 +628,9 @@ async def startup_event():
         app.state.history_startup = asyncio.create_task(
             _start_durable_history(app.state.history_cancel), name="history-startup",
         )
+        app.state.later_activation = asyncio.create_task(
+            _activate_later(app.state.history_cancel), name="later-activation",
+        ) if ask_again else None
     start_grant_refresh()
     app.state.signing_parameters_startup = asyncio.create_task(
         _start_signing_parameter_service(), name="signing-parameter-startup",
@@ -596,10 +672,10 @@ async def shutdown_event():
         # The steps below can end early. No change may still run in its thread then.
         await canonical_store.value.database.writer.close()
     if not disposable:
-        startup = app.state.history_startup
+        startups = [task for task in (app.state.history_startup, getattr(app.state, "later_activation", None)) if task]
         app.state.history_cancel.set()
-        done, _ = await asyncio.wait((startup,), timeout=5)
-        if not done:
+        _, waiting = await asyncio.wait(startups, timeout=5)
+        if waiting:
             logger.warning("startup_store_event status=shutdown_timeout")
             return
     from app.services.retention_maintenance import (

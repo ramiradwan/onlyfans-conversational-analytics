@@ -20,7 +20,7 @@ from app.core.lifecycle_receipts import startup_span
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import (LocalSQLite, ProjectionsSQLite, _checked_capacity_rows,
                                       _checked_durable_capacity, canonical_validation_cache, mark_sound)
-from app.persistence.managed_recovery import prune_managed_recovery_files
+from app.persistence.managed_recovery import prune_managed_recovery_files, prune_replaced_migration_backups
 from app.persistence.private_files import (
     PrivateFileSecurityError,
     apply_private_directory_security,
@@ -69,6 +69,10 @@ class MigrationChecksumError(MigrationError):
 
 class SchemaCompatibilityError(MigrationError):
     """The database ledger is missing, inconsistent, or newer than this binary."""
+
+
+class NewerSchemaError(SchemaCompatibilityError):
+    """A newer version of the app last wrote the database."""
 
 
 class MigrationLockError(MigrationError):
@@ -147,6 +151,17 @@ def is_unreadable(error: BaseException) -> bool:
     """Whether SQLite can't read the file as a database. A lock, a disk error or an unknown schema is not that."""
     return isinstance(error, sqlite3.DatabaseError) and (
         (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
+
+
+def can_pass(error: BaseException) -> bool:
+    """Whether another attempt can get past the error: a lock or a disk error, never what a file holds."""
+    lasting = sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB
+    return any(
+        isinstance(cause, (OSError, MigrationLockError, MigrationFileChangedError))
+        and not isinstance(cause, FileNotFoundError)
+        or isinstance(cause, sqlite3.OperationalError)
+        and (getattr(cause, "sqlite_errorcode", None) or sqlite3.SQLITE_ERROR) & 0xFF not in lasting
+        for cause in (error, error.__cause__))
 
 
 @contextmanager
@@ -582,9 +597,7 @@ class MigrationRunner:
         if completed:
             with startup_span("startup.migration_ledger_validation"):
                 self._validate_applied(connection, catalog)
-        if applied and any(migration.name == "retire_built_in_graph" for migration in pending):
-            self._compact_graph_retirement(connection)
-        if any(item.name == "retire_inbox_graph" for item in catalog) and connection.execute(
+        if connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='inbox_compaction_pending'"
         ).fetchone():
             if applied:
@@ -657,7 +670,7 @@ class MigrationRunner:
         for version, row in applied.items():
             migration = by_version.get(version)
             if migration is None:
-                raise SchemaCompatibilityError(
+                raise NewerSchemaError(
                     f"database schema version {version} is newer or missing from this binary"
                 )
             if row["name"] != migration.name or row["checksum"] != migration.checksum:
@@ -739,6 +752,7 @@ class MigrationRunner:
             os.replace(temporary, destination)
             apply_private_file_security(destination)
             sync_directory(destination.parent)
+            prune_replaced_migration_backups(destination)
             prune_managed_recovery_files(destination.parent, now=created_at)
         except PrivateFileSecurityError as error:
             temporary.unlink(missing_ok=True)

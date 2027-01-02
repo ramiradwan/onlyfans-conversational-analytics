@@ -53,6 +53,10 @@ _PROTECTION_PURPOSE = "desktop-upgrade:v1"
 class UpgradeRecoveryRequired(RuntimeError):
     """Closed, nonsecret refusal; no automatic restoration is available."""
 
+    def __init__(self, reason: str, *, needs: int = 0):
+        super().__init__(reason)
+        self.needs = needs
+
 
 @dataclass(frozen=True, slots=True)
 class UpgradeStore:
@@ -738,8 +742,9 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
                 _purge_checkpoint(cohort, None, should_cancel=should_cancel)
         size = sum((root / name).stat().st_size + ((root / (name + "-wal")).stat().st_size
                    if (root / (name + "-wal")).exists() else 0) for name in inspections)
-        if _available_disk_bytes(root) < 3 * size + _RESERVE_BYTES:
-            raise UpgradeRecoveryRequired("upgrade_space_insufficient")
+        needs = 3 * size + _RESERVE_BYTES
+        if _available_disk_bytes(root) < needs:
+            raise UpgradeRecoveryRequired("upgrade_space_insufficient", needs=needs)
         on_phase("checkpointing")
         cohort.mkdir()
         apply_private_directory_security(cohort)

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { EvidenceContext, QuestionEvidence } from '../analytics/questionContract';
-import { startingLine, stepCopy, type Failure, type Startup } from '../services/startupCopy';
+import { startingLine, stepCopy, type Startup } from '../services/startupCopy';
 import { namedStep, onResultsRemoved, readiness, removedAfter, resultVersion, subscribeReadiness, subscribeSteps, type Store } from '../services/startupReadiness';
 import type { FindingsState, FindingsStore } from '../store/findingsStore';
 import type { LiteralsState, LiteralsStore } from '../store/literalsStore';
@@ -21,18 +21,11 @@ export function useOutdated(known: number | undefined) {
   return (conversation: string) => !removed || conversation in removed;
 }
 
-export function useRetrying() {
-  return useSyncExternalStore(subscribeReadiness, readiness)?.retrying === true;
-}
-
 const stores: Record<Surface, Store> = { inbox: 'inbox', conversations: 'inbox', dashboard: 'inbox',
   analytics: 'analytics', questions: 'analytics', topics: 'findings', report: 'findings' };
 
-// The program prepares the analytics and the report again by itself. An inbox that didn't open needs a new start.
-function useFailedStart(surface: Surface): Failure {
-  const repeats = useRetrying() && stores[surface] !== 'inbox';
-  return { missing: surface, recovery: repeats ? 'repeats' : 'restart' };
-}
+// The program opens each store again by itself.
+const notOpen = (surface: Surface) => ({ missing: surface, recovery: 'repeats' as const });
 
 // The line for a longer step of the start, in place of the general one.
 function useStepLine(store: Store) {
@@ -43,9 +36,8 @@ export function useStartupMessage(surface: Surface, renewing = false): Startup |
   const store = stores[surface];
   const state = useStartupState(store);
   const step = useStepLine(store);
-  const failure = useFailedStart(surface);
   if (state === 'starting' && !renewing) return step ?? startingLine[surface];
-  return state === 'unavailable' ? failure : null;
+  return state === 'unavailable' ? notOpen(surface) : null;
 }
 
 // Only a surface that already displayed results reserves their space. The results of one fan pass the fan's conversations.
@@ -54,13 +46,12 @@ export function useSavedResults(surface: 'analytics' | 'topics' | 'questions' | 
   const store = conversations ? 'fan' : kind === 'metrics' ? 'analytics' : 'findings';
   const state = useStartupState(store);
   const step = useStepLine(store);
-  const failure = useFailedStart(surface);
   const version = useSyncExternalStore(subscribeReadiness, () => resultVersion(kind, conversations));
   const [last, setLast] = useState<number | null>(null);
   const blocked = state === 'starting' || state === 'unavailable';
   if (!blocked && shown && last !== version) setLast(version);
   const renewing = state !== 'unavailable' && last !== null && (blocked || (pending && last !== version));
-  const startup: Startup | null = !blocked || renewing ? null : state === 'unavailable' ? failure : step ?? startingLine[surface];
+  const startup: Startup | null = !blocked || renewing ? null : state === 'unavailable' ? notOpen(surface) : step ?? startingLine[surface];
   return { version, blocked, renewing, startup, shownBefore: last !== null };
 }
 

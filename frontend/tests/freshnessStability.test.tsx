@@ -47,11 +47,11 @@ describe('freshness evidence', () => {
     expect(presentFreshness({ freshness: fresh('current'), bridge: 'connected', interrupted: true, snapshotUsable: true, now, timeZone: 'UTC' })).toMatchObject({ label: 'Extension not connected', tone: 'attention' });
   });
   it.each([
-    ['restart', 'Conversations couldn’t load', 'Quit the app from its icon next to the clock, then open it again.'],
+    ['closed', 'Conversations couldn’t load', 'Conversations couldn’t load.'],
     ['none', 'Conversations unavailable', 'Conversations aren’t available for this account.'],
-  ] as const)('says that the app can’t prepare the inbox instead of that it catches up (%s)', (preparation, label, sentence) => {
+  ] as const)('says that the app can’t prepare the inbox instead of that it catches up (%s)', (preparation, label, title) => {
     const input = { freshness: fresh('current'), bridge: 'connected', preparation, snapshotUsable: false, now, timeZone: 'UTC' } as const;
-    expect(presentFreshness(input)).toEqual({ label, title: preparation === 'none' ? sentence : label + '.', sentence: preparation === 'none' ? '' : sentence, icon: preparation === 'none' ? 'none' : 'dot', tone: preparation === 'none' ? 'unknown' : 'attention' });
+    expect(presentFreshness(input)).toEqual({ label, title, sentence: '', icon: preparation === 'none' ? 'none' : 'dot', tone: preparation === 'none' ? 'unknown' : 'attention' });
     expect(presentFreshness({ ...input, bridge: 'reconnecting' }).label).toBe('');
     expect(presentFreshness({ ...input, interrupted: true }).label).toBe('Extension not connected');
   });

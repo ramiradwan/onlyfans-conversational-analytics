@@ -515,7 +515,7 @@ export interface SystemStatePayload {
   storage?: { history: string; vault: string | null; text_analysis?: string };
   /** Without `metrics`, it isn't known yet what the Summary can answer. */
   publications?: { metrics?: string; findings: string; counting?: Counting; disk_full?: true };
-  startup?: Removals & { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics?: StoreAvailability; retrying?: boolean; steps?: Partial<Record<'inbox' | 'findings' | 'analytics', string>> };
+  startup?: Removals & { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics?: StoreAvailability; steps?: Partial<Record<'inbox' | 'findings' | 'analytics', string>> };
   creator_account_id: string;
   processing_mode: 'processing_snapshot' | 'realtime' | 'resyncing';
   readiness: 'ready' | 'degraded' | 'unavailable';

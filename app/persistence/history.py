@@ -31,7 +31,7 @@ from app.persistence.database import (
     retention_utc_us,
 )
 from app.persistence.managed_recovery import migration_backups_dir, remove_set_aside_stores
-from app.persistence.migrations import MigrationChecksumError, MigrationRunner, is_unreadable
+from app.persistence.migrations import MigrationChecksumError, MigrationRunner, can_pass, is_unreadable
 from app.persistence.message_observations import observe_message, observe_snapshot
 from app.persistence.deletion_scope import was_deleted
 from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until, purge_message_conflicts
@@ -2455,7 +2455,10 @@ class ProjectionRepository:
 
         try:
             database = _open()
-        except (sqlite3.DatabaseError, MigrationChecksumError):
+        except (sqlite3.DatabaseError, MigrationChecksumError) as error:
+            if can_pass(error):
+                # A lock, a full drive or a disk error says nothing about the file.
+                raise
             # The read model is rebuildable derived state. Quarantine an
             # unreadable or schema-drifted file, recreate it empty and remove the
             # old one; canonical catch-up repopulates it. Canonical corruption is

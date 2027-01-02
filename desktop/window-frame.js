@@ -2,16 +2,17 @@
 (() => {
   const shell = location.origin === 'http://tauri.localhost'
     && location.href === location.origin + location.pathname
-    && ['/', '/index.html', '/unavailable.html', '/data-recovery.html'].includes(location.pathname);
+    && ['/', '/index.html', '/unavailable.html'].includes(location.pathname);
   const local = location.origin === 'http://bridge.localhost:17871'
-    && (['/', '/onboarding', '/provisioning', '/api/v1/session/handoff'].includes(location.pathname)
+    && (['/', '/inbox', '/analytics', '/graph-explorer', '/settings', '/account',
+      '/onboarding', '/provisioning', '/api/v1/session/handoff'].includes(location.pathname)
       || location.pathname.startsWith('/onboarding/') || location.pathname.startsWith('/provisioning/'));
   if (window !== window.top || !(shell || local)) return;
 
   const invoke = (action) => window.__TAURI__.core.invoke('desktop_window', { action });
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(`
-    :host { display: inline-flex; align-self: center; flex: 0 0 auto; margin-inline-start: auto; color: inherit; }
+    :host { display: inline-flex; align-items: center; align-self: center; flex: 0 0 auto; margin-inline-start: auto; color: inherit; }
     button { appearance: none; display: grid; place-items: center; width: 44px; height: 40px;
       margin: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: default; }
     button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }

@@ -593,3 +593,20 @@ def test_only_confirmed_pages_count_as_damage(raised, answer, cancelled, expecte
         raise raised
     assert check.ran == ran and is_unreadable(caught.value) == (expected is DamagedPagesError)
     assert expected in (DamagedPagesError, MigrationCancelled) or caught.value is raised
+
+
+@pytest.mark.parametrize("code", [5, 10, 13], ids=["locked", "disk", "full"])
+def test_an_inbox_that_cannot_be_opened_now_is_kept(tmp_path, monkeypatch, code):
+    path = tmp_path / INBOX.filename
+    ProjectionRepository.open_database(path)
+    made = path.stat().st_ino
+
+    def fail(runner):
+        raise failure(code)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(MigrationRunner, "run", fail)
+        with pytest.raises(sqlite3.OperationalError):
+            ProjectionRepository.open_database(path)
+    ProjectionRepository.open_database(path)
+    assert path.stat().st_ino == made and not list(tmp_path.glob("*.quarantine*"))

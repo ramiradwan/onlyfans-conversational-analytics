@@ -329,6 +329,22 @@ def test_windowed_startup_without_console_streams(monkeypatch, startup):
         assert packaged_entry.run_brain() == 0
 
 
+@pytest.mark.parametrize("mode", ["configured", "provisioning"])
+def test_a_setup_has_no_saved_messages_to_wait_for(monkeypatch, startup, tmp_path, mode):
+    from app.core import failure_report
+
+    steps = []
+    monkeypatch.setattr(failure_report, "opened", lambda: steps.append("opened"))
+    monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership",
+                        lambda: SimpleNamespace(mode=mode, root=tmp_path))
+    monkeypatch.setattr(packaged_entry, "select_brain_application", lambda **kwargs: startup.application)
+    monkeypatch.setattr(packaged_entry, "supervised_server",
+                        lambda *_: SimpleNamespace(run=lambda: steps.append("serving")))
+    monkeypatch.setattr(startup.application.state, "completion_requested", False, raising=False)
+    assert packaged_entry.run_brain() == 0
+    assert steps == (["serving"] if mode == "configured" else ["opened", "serving"])
+
+
 def test_unpolled_validating_stretch_keeps_pipe_alive(monkeypatch, startup):
     interval = 0.03
     monkeypatch.setattr(status, "HEARTBEAT_SECONDS", interval)
@@ -373,8 +389,7 @@ def test_unpolled_validating_stretch_keeps_pipe_alive(monkeypatch, startup):
     assert workers and all(worker.daemon and not worker.is_alive() for worker in workers)
 
 
-@pytest.mark.parametrize("terminal,reason", [("ready-to-check-listener", None), ("recovery-required", "maintenance")])
-def test_heartbeat_terminal_race_preserves_pipe_order(monkeypatch, terminal, reason):
+def test_heartbeat_terminal_race_preserves_pipe_order(monkeypatch):
     monkeypatch.setattr(status, "HEARTBEAT_SECONDS", 0)
     real_write = os.write
     for _ in range(25):
@@ -402,7 +417,7 @@ def test_heartbeat_terminal_race_preserves_pipe_order(monkeypatch, terminal, rea
         def finish():
             terminal_attempted.set()
             try:
-                emitter.emit(terminal, reason)
+                emitter.emit("ready-to-check-listener")
             except BaseException as error:
                 errors.append(error)
             finally:
@@ -428,7 +443,7 @@ def test_heartbeat_terminal_race_preserves_pipe_order(monkeypatch, terminal, rea
         assert not errors
         assert not heartbeat.is_alive() and not finisher.is_alive()
         assert [frame["seq"] for frame in frames] == [1, 2, 3]
-        assert [frame["phase"] for frame in frames] == ["validating", "validating", terminal]
+        assert [frame["phase"] for frame in frames] == ["validating", "validating", "ready-to-check-listener"]
         emitter.cancelled()
         assert emitter.sequence == 3
 

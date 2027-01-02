@@ -5,9 +5,11 @@ from __future__ import annotations
 import gc
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Sequence
 
+from app.core import failure_report
 from app.core.customer_release import (
     load_customer_release_config,
     resolve_hosted_api_origin,
@@ -149,9 +151,25 @@ class ObservedApplication:
                 self.drained = False
         try:
             await self.application(scope, receive, observed_send if scope["type"] == "lifespan" else send)
-        except BaseException:
+        except BaseException as error:
             self.drained = False
+            if scope["type"] == "lifespan" and isinstance(error, Exception) and not self.stopped.is_set():
+                failure_report.end("start", "program_failed", error)
             raise
+
+
+@contextmanager
+def reporting_its_end():
+    """Name the failure that ends the program before it can serve."""
+    from app.core.startup_maintenance import StartupRefused
+    try:
+        yield
+    except StartupRefused as refused:
+        failure_report.end("start", str(refused), refused.__context__ or refused, needs=refused.needs)
+        raise
+    except Exception as error:
+        failure_report.end("start", "program_failed", error)
+        raise
 
 
 def run_brain() -> int:
@@ -179,18 +197,15 @@ def run_brain() -> int:
         if transition is None or not transition.request():
             request_exit()
     # Observe the parent before root inspection or a migrating constructor.
-    with parent_lifetime(request_exit, drained=lambda: observed_application is not None and observed_application.drained), bootstrap_status(stopped) as status, startup_migration_supervision(status.cancelled):
+    with parent_lifetime(request_exit, drained=lambda: observed_application is not None and observed_application.drained), bootstrap_status(stopped) as status, failure_report.connected(status.failure, request_exit), startup_migration_supervision(status.cancelled), reporting_its_end():
         if stopped.is_set():
             return 1
-        try:
-            state = acquire_runtime_ownership()
-        except StartupRefused as error:
-            status.emit("recovery-required", "writer-conflict" if str(error) == "runtime_writer_conflict" else "retained-data")
-            raise
+        state = acquire_runtime_ownership()
         if stopped.is_set():
             return 1
         from app.onboarding import timing
         timing.record_to(state.root)
+        failure_report.recorded_in(state.root)
         history_checks = {}
         try:
             admit_retained_schemas(state, should_cancel=status.cancelled, on_phase=status.maintenance_phase,
@@ -198,7 +213,6 @@ def run_brain() -> int:
         except StartupRefused:
             if stopped.is_set():
                 return 1
-            status.emit("recovery-required", "maintenance")
             raise
         if stopped.is_set():
             return 1
@@ -261,6 +275,9 @@ def run_brain() -> int:
             server = supervised_server(configuration, served)
             if stopped.is_set():
                 server.should_exit = True
+            if state.mode != "configured":
+                # A setup has no saved messages to open.
+                failure_report.opened()
             server.run()
             if observed_application.drained:
                 from app.persistence.upgrade_lifecycle import record_normal_close
@@ -271,6 +288,8 @@ def run_brain() -> int:
                     pass
             if status.phase == "ready-to-check-listener":
                 status.shutdown_complete(observed_application.drained)
+        if failure_report.ending():
+            return 78
     return 75 if (state.mode != "configured" and application.state.completion_requested
                   and (transition is None or not transition.configured)) else 0
 
@@ -303,18 +322,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments == ("--brain",):
         if sys.platform == "win32" and not published:
             return 78
-        from app.core.startup_maintenance import StartupRefused
+        # The status pipe already reports why the program ends. Any failure must
+        # terminate a windowed frozen process, rather than enter PyInstaller's
+        # unhandled-exception dialog.
         try:
-            return run_brain()
-        except StartupRefused as error:
-            # The status pipe already reports the bounded recovery reason.
-            # An expected refusal must terminate a windowed frozen process,
-            # rather than enter PyInstaller's unhandled-exception dialog.
+            from app.core.startup_maintenance import StartupRefused
+            try:
+                return run_brain()
+            except StartupRefused as error:
+                if sys.stderr is not None:
+                    import re
+                    reason = str(error)
+                    print(reason if re.fullmatch(r"[a-z][a-z_]{0,95}", reason) else "startup_refused", file=sys.stderr)
+                return 78
+        except Exception:
             if sys.stderr is not None:
-                import re
-                reason = str(error)
-                print(reason if re.fullmatch(r"[a-z][a-z_]{0,95}", reason) else "startup_refused", file=sys.stderr)
-            return 78
+                import traceback
+                traceback.print_exc()
+            return 1
     raise SystemExit("Open Conversation Analytics using Bridge.exe. Brain.exe is an internal service.")
 
 

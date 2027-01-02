@@ -195,7 +195,7 @@ def test_incompatible_ledger_is_never_fresh_or_rewritten(tmp_path, mutation):
         else:
             connection.execute("PRAGMA user_version=0")
     before = authority_bytes(tmp_path)
-    with pytest.raises(StartupRefused, match="retained_schema_incompatible"):
+    with pytest.raises(StartupRefused, match="saved_data_newer" if mutation == "future" else "retained_schema_incompatible"):
         admit_retained_schemas(RetainedState(tmp_path, "provisioning", (AUTH.filename,)))
     assert authority_bytes(tmp_path) == before
 

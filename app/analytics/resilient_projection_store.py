@@ -64,7 +64,6 @@ class LazySQLiteAnalyticsProjectionStore:
         self._needs_recovery = False
         self._open_failed = False
         self._closed = False
-        self.initial_validation_failed = False
         self.recovery_count = 0
 
     @property
@@ -134,7 +133,7 @@ class LazySQLiteAnalyticsProjectionStore:
     def ensure_ready(self) -> None:
         """Validate before opening. Only a damaged or replaced store can be set aside."""
         with then_look_again(), self._startup_open_lock():
-            if self._closed or self.initial_validation_failed:
+            if self._closed:
                 raise ProjectionStorageUnavailable()
             database = self._database
             if database is not None:
@@ -163,16 +162,10 @@ class LazySQLiteAnalyticsProjectionStore:
                     break
                 except Exception as error:
                     self._open_failed = True
-                    if not self.recovery_count:
-                        if _integrity_failure(error) and not is_unreadable(error):
-                            self.initial_validation_failed = True
-                            raise ProjectionStorageUnavailable() from None
-                        if isinstance(error, GraphRetirementUpgradeError):
-                            # Reopening after the ledger commits cannot retry the compaction.
-                            if error.migration_committed:
-                                raise
-                            self._record_recovery_failure_unlocked()
-                            raise ProjectionStorageUnavailable() from None
+                    if not self.recovery_count and (isinstance(error, GraphRetirementUpgradeError)
+                                                    or _integrity_failure(error) and not is_unreadable(error)):
+                        self._record_recovery_failure_unlocked()
+                        raise ProjectionStorageUnavailable() from None
                     damaged = _requires_quarantine(error)
                     if damaged:
                         self._needs_recovery = True

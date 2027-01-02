@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core import failure_report
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories, open_bridge_repositories
 from app.persistence.history import (
@@ -1283,17 +1284,22 @@ def _corrupt() -> sqlite3.DatabaseError:
 
 
 @pytest.mark.asyncio
-async def test_nothing_starts_work_on_a_damaged_inbox_again(monkeypatch) -> None:
+async def test_a_damaged_inbox_ends_the_program_once_and_nothing_starts_its_work_again(monkeypatch) -> None:
     inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
     inbox.error = _corrupt()
     monkeypatch.setattr(inbox.repositories.projection, "damaged", Mock(return_value=True))
     await inbox.open_page()
-    for _ in range(3):
-        # A deletion that waits for this work must not take it as done.
-        with pytest.raises(ProjectionDamaged):
-            await inbox.manager.project_committed_state(ACCOUNT)
+    told, stop = [], Mock()
+    with failure_report.connected(lambda line: told.append(json.loads(line)), stop):
+        for _ in range(3):
+            # A deletion that waits for this work must not take it as done.
+            with pytest.raises(ProjectionDamaged):
+                await inbox.manager.project_committed_state(ACCOUNT)
+    assert [(report["part"], report["code"], report["ends"]) for report in told] == [("inbox", "inbox_damaged", True)]
+    stop.assert_called_once_with()
     assert inbox.attempts == 1 and not [repeat for _, repeat in repeats if not repeat.cancelled()]
-    assert [message["payload"]["detail"] for message in inbox.sent if message["type"] == "system.state"] == ["projection_damaged"]
+    # The new start makes the file again before a page would hear of it.
+    assert not [message for message in inbox.sent if message["type"] == "system.state"]
     await inbox.manager.stop()
 
 

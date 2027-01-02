@@ -67,7 +67,7 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
     app.state.account_passkey_authority = authority
     app.include_router(webauthn.router)
     app.include_router(transport_ws.router)
-    opened = StartupState(inbox="ready", findings="ready", analytics="ready", retrying=None, steps=None)
+    opened = StartupState(inbox="ready", findings="ready", analytics="ready", steps=None)
     app.state.startup_states = Mock(listen=lambda account, wake: nullcontext(lambda again: opened))
     app.dependency_overrides[webauthn.require_activated_runtime] = lambda: None
     monkeypatch.setattr(settings, "auth_database_path", path)

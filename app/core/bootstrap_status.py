@@ -1,7 +1,7 @@
 """Bounded child-owned startup observations; these never admit a listener."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import json
 import os
@@ -19,8 +19,7 @@ HEARTBEAT_SECONDS = 5
 MAINTENANCE_PROGRESS_SECONDS = 4
 _REPORT_PROGRESS = ContextVar("report_maintenance_progress", default=True)
 PHASES = ("starting", "checking", "checkpointing", "migrating", "validating",
-          "ready-to-check-listener", "recovery-required")
-REASONS = {"retained-data", "writer-conflict", "maintenance", "cancelled", "installation"}
+          "ready-to-check-listener")
 
 
 def _descriptor(value: str) -> int:
@@ -71,25 +70,31 @@ class BootstrapStatus:
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
 
-    def emit(self, phase: str, reason: str | None = None) -> None:
+    def emit(self, phase: str) -> None:
         with self._lock:
-            self._emit(phase, reason)
-        if phase in {"ready-to-check-listener", "recovery-required"}:
+            self._emit(phase)
+        if self.terminal:
             self._stop_heartbeats()
 
-    def _emit(self, phase: str, reason: str | None = None) -> None:
+    def failure(self, line: bytes) -> None:
+        """Pass a failure line on. It is no frame: it moves no phase and renews no deadline."""
+        with self._lock:
+            if self.descriptor is not None:
+                # Without a reader nobody is left to tell, and the lifetime pipe ends the program.
+                with suppress(OSError):
+                    os.write(self.descriptor, line)
+
+    def _emit(self, phase: str) -> None:
         if (phase not in PHASES or self.terminal or (self.phase is not None and
-                PHASES.index(phase) < PHASES.index(self.phase))
-                or (phase == "recovery-required" and reason not in REASONS)
-                or (phase != "recovery-required" and reason is not None)):
+                PHASES.index(phase) < PHASES.index(self.phase))):
             raise ValueError("bootstrap status transition refused")
         self.phase = phase
         self.last_emitted = time.monotonic()
-        self.terminal = phase in {"ready-to-check-listener", "recovery-required"}
+        self.terminal = phase == "ready-to-check-listener"
         if self.descriptor is None:
             return
         self.sequence += 1
-        frame = (json.dumps({"schema": SCHEMA, "seq": self.sequence, "phase": phase, "reason": reason},
+        frame = (json.dumps({"schema": SCHEMA, "seq": self.sequence, "phase": phase, "reason": None},
                             separators=(",", ":")) + "\n").encode("utf-8")
         self.total_bytes += len(frame)
         if len(frame) > MAX_FRAME_BYTES or self.sequence > MAX_FRAMES or self.total_bytes > MAX_TOTAL_BYTES:

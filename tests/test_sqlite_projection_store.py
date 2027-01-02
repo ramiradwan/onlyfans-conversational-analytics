@@ -41,6 +41,52 @@ def owner_at(path):
     return LazySQLiteAnalyticsProjectionStore(path, contributions=None, retry_backoff_seconds=0)
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_later_start_finishes_the_compaction_that_an_upgrade_owes(tmp_path, monkeypatch, damaged):
+    from app.persistence.migrations import MigrationRunner
+    from tests.retired_graph_fixture import earlier_catalog
+
+    path = tmp_path / "analytics.sqlite3"
+    previous = ProjectionsDatabase(path, migrations_dir=earlier_catalog(tmp_path, 42))
+    with previous.transaction() as connection:
+        connection.execute("CREATE TABLE fixture_pages(data BLOB)")
+        connection.execute("INSERT INTO fixture_pages VALUES(zeroblob(131072))")
+        connection.execute("DROP TABLE fixture_pages")
+    original = path.stat().st_ino
+
+    def fail(runner, connection):
+        error = sqlite3.DatabaseError("synthetic compaction failure")
+        error.sqlite_errorcode = 13  # SQLITE_FULL
+        raise error
+
+    with monkeypatch.context() as inject:
+        inject.setattr(MigrationRunner, "_compact_graph_retirement", fail)
+        for _ in range(2):
+            owner = owner_at(path)
+            for _ in range(2):
+                with pytest.raises(ProjectionStorageUnavailable):
+                    owner.ensure_ready()
+            owner.close()
+
+    if damaged:
+        def unreadable(runner, connection):
+            error = sqlite3.DatabaseError("synthetic damaged page")
+            error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+            raise error
+
+        monkeypatch.setattr(MigrationRunner, "_compact_graph_retirement", unreadable)
+    owner = owner_at(path)
+    owner.ensure_ready()
+    with owner.database.read() as connection:
+        # A new file never held what the compaction removes.
+        assert damaged or connection.execute("PRAGMA freelist_count").fetchone()[0] == 0
+        assert not connection.execute("SELECT 1 FROM sqlite_schema WHERE type='view' "
+                                      "AND name='inbox_compaction_pending'").fetchone()
+    # A file that can't be read is made again. Any other file is kept.
+    assert (path.stat().st_ino != original) is damaged
+    owner.close()
+
+
 @pytest.mark.parametrize("failure", [OSError, ReportUpgradeError])
 def test_open_failure_retries_original_file_and_never_acks_absence(tmp_path, monkeypatch, failure):
     path = tmp_path / "analytics.sqlite3"
@@ -62,7 +108,7 @@ def test_open_failure_retries_original_file_and_never_acks_absence(tmp_path, mon
             with pytest.raises(ProjectionStorageUnavailable), owner.lifecycle_store():
                 pytest.fail("failed validation must not acknowledge absence")
             assert owner.startup_readiness() == "unavailable"
-            assert owner.database is None and not owner.initial_validation_failed
+            assert owner.database is None
     owner.ensure_ready()
     assert owner.startup_readiness() == "ready" and path.stat().st_ino == original
     with owner.report_read_snapshot() as db:

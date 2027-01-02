@@ -86,7 +86,8 @@
         "desktop/src-tauri/src/host.rs",
         "desktop/src-tauri/src/policy.rs",
         "desktop/src-tauri/src/bootstrap.rs",
-        "desktop/shell/data-recovery.html"
+        "desktop/src-tauri/src/recovery.rs",
+        "desktop/shell/unavailable.html"
       ]
     }
   },
@@ -187,8 +188,8 @@
       "success_state": "desktop.setup_loading"
     },
     {
-      "id": "desktop-retained-data-recovery",
-      "entry_state": "desktop.retained_data_recovery",
+      "id": "desktop-start-recovery",
+      "entry_state": "desktop.start_failed",
       "success_state": "desktop.passkey_sign_in"
     },
     {
@@ -4502,34 +4503,39 @@
       ]
     },
     {
-      "id": "desktop.retained_data_recovery",
+      "id": "desktop.start_failed",
       "surface": "desktop.runtime",
       "anchor": {
-        "file": "desktop/shell/data-recovery.html",
-        "text": "data-journey-state=\"desktop.retained_data_recovery\""
+        "file": "desktop/shell/unavailable.html",
+        "text": "data-journey-state=\"desktop.start_failed\""
       },
       "transitions": [
         {
           "to": "desktop.passkey_sign_in",
           "by": "user",
-          "action": "Quit, restore access with a compatible approved app version, then reopen"
+          "action": "Close the named program, free up room, install the newest version or open the app again"
         },
         {
           "to": "desktop.setup_loading",
           "by": "user",
-          "action": "Reopen a provisioning installation with a compatible approved version"
+          "action": "Do the same while setup isn't finished"
         }
       ],
       "evidence": [
         {
           "kind": "unit",
-          "file": "desktop/src-tauri/src/bootstrap.rs",
-          "name": "refusal_exit_and_status_frame_share_a_closed_recovery_outcome"
+          "file": "desktop/src-tauri/src/recovery.rs",
+          "name": "three_restarts_with_growing_pauses_and_then_one_page"
         },
         {
           "kind": "unit",
-          "file": "desktop/src-tauri/src/policy.rs",
-          "name": "recovery_guidance_is_a_fixed_unadmitted_shell_document"
+          "file": "desktop/src-tauri/src/recovery.rs",
+          "name": "opening_the_app_on_a_page_starts_it_afresh_with_the_count_at_zero"
+        },
+        {
+          "kind": "browser",
+          "file": "tools/visual-capture/setup-first-paint.test.mjs",
+          "name": "failure pages and terminal support fit the title column with native Close"
         }
       ]
     },

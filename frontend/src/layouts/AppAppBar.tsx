@@ -29,10 +29,9 @@ const interrupted = () => connectionGrace.getSnapshot() === 'interrupted';
 function appBarFreshness(state: Readonly<BridgeTransportState>, updated: number | null = null): FreshnessPresentation {
   const check = state.catchupFreshness;
   const first = state.viewRevision === null;
-  const preparation: ReturnType<typeof preparationRecovery> = readiness()?.inbox === 'unavailable' ? 'restart' : preparationRecovery(state.system);
   const input: FreshnessInput = { freshness: check?.status === 'current' && !messagesCurrent(state) || check?.reason === 'extension_offline'
     ? null : check, bridge: state.connection, interrupted: inboxReady() && interrupted(), first,
-    preparation: preparation === 'repeats' ? null : preparation,
+    preparation: readiness()?.inbox === 'unavailable' ? 'closed' : preparationRecovery(state.system) === 'none' ? 'none' : null,
     snapshotUsable: inboxReady() && state.viewRevision !== null && state.readModelState === 'realtime',
     now: new Date(), timeZone: viewerTimeZone() };
   if (state.protocolError?.fatal) return { label: 'Action needed', title: 'Action needed', sentence: protocolErrorText(state.protocolError),

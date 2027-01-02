@@ -230,7 +230,6 @@ describe('AppBar freshness authority', () => {
     const system = { ...state().system!, readiness: 'unavailable' as const };
     for (const [change, label] of [
       [{ processing_mode: 'resyncing', detail: 'projection_failed' }, 'Catching up'],
-      [{ detail: 'projection_damaged' }, 'Conversations couldn’t load'],
       [{}, 'Conversations unavailable'],
     ] as const) expect(getStatusPresentation(state({ system: { ...system, ...change } })).label).toBe(label);
     // At the start only the progress of the start says that the inbox can't be opened.

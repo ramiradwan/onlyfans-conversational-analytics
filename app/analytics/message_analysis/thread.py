@@ -195,8 +195,6 @@ class MessageAnalysisFollower:
             while not self._stopped.is_set():
                 rows = self.projections.database
                 try:
-                    if self.projections.initial_validation_failed:
-                        return
                     self.projections.ensure_ready()
                     rows = self.projections.database
                     if rows is None:

@@ -64,7 +64,7 @@ def unchanging(**stores):
 
     @contextmanager
     def listen(account, wake):
-        states = iter([StartupState(**stores, retrying=None, steps=None)])
+        states = iter([StartupState(**stores, steps=None)])
         yield lambda: next(states, None)
 
     return SimpleNamespace(listen=listen)

@@ -11,6 +11,7 @@ import { bridgeTransportStore } from '@store/transportStore';
 import { useUserStore } from '@store/userStore';
 
 import { inboxSelection } from './components/inbox/inboxModel';
+import { PageBoundary } from './components/ui/PageBoundary';
 import type { ProtocolErrorPayload } from './protocol';
 import { AppRouter } from './routing/AppRouter';
 import { authorityRecoveryApi, reconnectDesktopOnboarding } from './services/desktopOnboarding';
@@ -51,7 +52,7 @@ export function App() {
   const saved = new URLSearchParams(window.location.search).get('view') === 'saved-data';
   return <ThemeProvider theme={theme} {...colorSchemeProps} disableTransitionOnChange>
     <CssBaseline />{globalStyles}
-    {saved ? <SavedDataView /> : <RuntimeApp />}
+    <PageBoundary>{saved ? <SavedDataView /> : <RuntimeApp />}</PageBoundary>
   </ThemeProvider>;
 }
 

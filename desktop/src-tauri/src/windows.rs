@@ -1,5 +1,8 @@
 //! Native handles never cross the renderer boundary.
-use crate::policy::{Listener, PORT};
+use crate::{
+    policy::{Listener, PORT},
+    recovery::{Holder, Report, Reports},
+};
 use std::{
     ffi::OsString,
     mem::{size_of, zeroed},
@@ -17,7 +20,9 @@ use windows_sys::Win32::{
     System::{
         JobObjects::*,
         Pipes::{CreatePipe, PeekNamedPipe},
+        SystemInformation::GetSystemWindowsDirectoryW,
         Threading::*,
+        WindowsProgramming::QueryUnbiasedInterruptTime,
     },
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
@@ -47,6 +52,15 @@ impl Handle {
 
 pub(crate) fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
+}
+
+/// A clock that stands still while the computer sleeps, so a sleep never looks like a failure.
+pub fn awake_now() -> std::time::Instant {
+    static START: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+    let mut ticks = 0;
+    unsafe { QueryUnbiasedInterruptTime(&mut ticks) };
+    let (base, first) = *START.get_or_init(|| (std::time::Instant::now(), ticks));
+    base + std::time::Duration::from_nanos(ticks.saturating_sub(first) * 100)
 }
 
 fn servicing_marker(code: &str) -> Option<Vec<u16>> {
@@ -382,15 +396,12 @@ pub fn claim_runtime_root(
     )?;
     match unsafe { WaitForSingleObject(handle.0, 0) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => {
-            let ownership = RootOwnership {
+            // The port is looked at before every start of the program, this one too.
+            Ok(RootOwnership {
                 handle,
                 owned: true,
                 _thread: std::marker::PhantomData,
-            };
-            if !listeners()?.is_empty() {
-                return Err("runtime_installation_conflict");
-            }
-            Ok(ownership)
+            })
         }
         WAIT_TIMEOUT => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -526,28 +537,30 @@ pub(crate) fn process_image(process: HANDLE) -> Result<PathBuf> {
         .map_err(|_| "owner_inspection_failed")
 }
 
-/// Open the fixed Windows Privacy page from the passkey permission remedy.
-pub fn open_passkey_privacy_settings() -> Result<()> {
+/// Ask Windows to open an address that the app itself has chosen, never one from a page.
+pub fn open_address(address: &str) -> bool {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
-    let uri: Vec<u16> = "ms-settings:privacy"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
     let result = unsafe {
         ShellExecuteW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            uri.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            null_mut(),
+            null(),
+            wide(std::ffi::OsStr::new(address)).as_ptr(),
+            null(),
+            null(),
             SW_SHOWNORMAL,
         )
     };
-    if result as isize <= 32 {
-        return Err("windows_settings_unavailable");
+    result as isize > 32
+}
+
+/// Open one fixed page of Windows Settings.
+pub fn open_settings(page: &'static str) -> Result<()> {
+    if open_address(&format!("ms-settings:{page}")) {
+        Ok(())
+    } else {
+        Err("windows_settings_unavailable")
     }
-    Ok(())
 }
 
 /// Respect the launching program's explicit hidden or nonactivating start.
@@ -605,6 +618,18 @@ fn listener(address: IpAddr, pid: u32) -> Result<Listener> {
 
 /// Both address families are inspected; wildcard and extra listeners fail admission.
 pub fn listeners() -> Result<Vec<Listener>> {
+    port_owners()?
+        .into_iter()
+        .map(|(address, pid)| listener(address, pid))
+        .collect()
+}
+
+/// Whether anyone at all listens on the app's port, also someone that can't be inspected.
+pub fn port_taken() -> Result<bool> {
+    Ok(!port_owners()?.is_empty())
+}
+
+fn port_owners() -> Result<Vec<(IpAddr, u32)>> {
     let mut result = Vec::new();
     for family in [AF_INET, AF_INET6] {
         unsafe {
@@ -659,12 +684,191 @@ pub fn listeners() -> Result<Vec<Listener>> {
                     )
                 };
                 if u16::from_be(port as u16) == PORT {
-                    result.push(listener(address, pid)?);
+                    result.push((address, pid));
                 }
             }
         }
     }
     Ok(result)
+}
+
+/// What Windows tells about the process on the port. Any of it can be missing.
+struct Facts {
+    pid: u32,
+    /// The file name, also of a process that this user may not open.
+    file: Option<String>,
+    image: Option<PathBuf>,
+    same_user: Option<bool>,
+    description: Option<String>,
+}
+
+/// Who holds the app's port, for the words on a page only. Admission uses `listeners`.
+pub fn port_holder(own: &Path) -> Option<Holder> {
+    let pid = match port_owners() {
+        Ok(owners) => owners.first()?.1,
+        Err(_) => return Some(Holder::Unknown),
+    };
+    let process = Handle::checked(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) },
+        "owner_inspection_failed",
+    )
+    .ok();
+    let image = process
+        .as_ref()
+        .and_then(|process| process_image(process.0).ok());
+    let facts = Facts {
+        pid,
+        file: image
+            .as_ref()
+            .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .or_else(|| process_file(pid)),
+        same_user: process
+            .as_ref()
+            .and_then(|process| Some(process_sid(process.0).ok()? == current_sid().ok()?)),
+        description: image.as_deref().and_then(file_description),
+        image,
+    };
+    Some(holder(facts, own, &windows_directory()?))
+}
+
+fn holder(facts: Facts, own: &Path, windows: &Path) -> Holder {
+    const PRODUCT: &str = "Conversation Analytics";
+    let Some(file) = facts.file else {
+        // The system process answers for Windows' own network services.
+        return if facts.pid <= 4 {
+            Holder::Windows
+        } else {
+            Holder::Unknown
+        };
+    };
+    let described = facts.description.as_deref().map(str::trim);
+    if own
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&file))
+        || described == Some(PRODUCT)
+    {
+        // A process of the same user can always be opened.
+        return if facts.same_user == Some(true) {
+            Holder::OwnCopy
+        } else {
+            Holder::OtherAccount
+        };
+    }
+    let inside = match &facts.image {
+        Some(image) => dunce::simplified(image)
+            .to_string_lossy()
+            .to_lowercase()
+            .starts_with(&format!("{}\\", windows.to_string_lossy().to_lowercase())),
+        None => [windows.join("System32"), windows.to_path_buf()]
+            .iter()
+            .any(|folder| folder.join(&file).is_file()),
+    };
+    if facts.pid <= 4 || inside {
+        return Holder::Windows;
+    }
+    let stem = file
+        .strip_suffix(".exe")
+        .or(file.strip_suffix(".EXE"))
+        .unwrap_or(&file);
+    let name: String = described
+        .filter(|name| !name.is_empty())
+        .unwrap_or(stem)
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        Holder::Unknown
+    } else {
+        Holder::Program(name)
+    }
+}
+
+fn windows_directory() -> Option<PathBuf> {
+    let mut buffer = [0u16; 260];
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    (1..buffer.len() as u32)
+        .contains(&length)
+        .then(|| PathBuf::from(OsString::from_wide(&buffer[..length as usize])))
+}
+
+/// The file name of a process that may belong to another user.
+fn process_file(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    unsafe {
+        let snapshot = Handle::checked(
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0),
+            "owner_inspection_failed",
+        )
+        .ok()?;
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot.0, &mut entry);
+        while more != 0 {
+            if entry.th32ProcessID == pid {
+                let length = entry.szExeFile.iter().position(|value| *value == 0)?;
+                return (length > 0).then(|| String::from_utf16_lossy(&entry.szExeFile[..length]));
+            }
+            more = Process32NextW(snapshot.0, &mut entry);
+        }
+        None
+    }
+}
+
+/// The name that Task Manager shows for a program.
+fn file_description(image: &Path) -> Option<String> {
+    let path = wide(dunce::simplified(image).as_os_str());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
+        if size == 0 || size > 1 << 20 {
+            return None;
+        }
+        let mut block = vec![0u32; (size as usize).div_ceil(4)];
+        if GetFileVersionInfoW(path.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let query = |name: &str| {
+            let (mut value, mut length) = (null_mut(), 0);
+            let found = VerQueryValueW(
+                block.as_ptr().cast(),
+                wide(std::ffi::OsStr::new(name)).as_ptr(),
+                &mut value,
+                &mut length,
+            );
+            (found != 0 && !value.is_null() && length > 0)
+                .then_some((value.cast::<u16>(), length as usize))
+        };
+        let (language, length) = query("\\VarFileInfo\\Translation")?;
+        if length < 4 {
+            return None;
+        }
+        let (text, length) = query(&format!(
+            "\\StringFileInfo\\{:04x}{:04x}\\FileDescription",
+            language.read_unaligned(),
+            language.add(1).read_unaligned()
+        ))?;
+        let text = std::slice::from_raw_parts(text, length);
+        let length = text.iter().position(|value| *value == 0).unwrap_or(length);
+        Some(String::from_utf16_lossy(&text[..length]))
+    }
+}
+
+/// How much of `needs` the drive of `path` lacks for this user, in bytes.
+pub fn missing_room(path: &Path, needs: u64) -> u64 {
+    let mut free = 0;
+    let found = path.ancestors().any(|folder| unsafe {
+        GetDiskFreeSpaceExW(
+            wide(folder.as_os_str()).as_ptr(),
+            &mut free,
+            null_mut(),
+            null_mut(),
+        ) != 0
+    });
+    if found {
+        needs.saturating_sub(free)
+    } else {
+        0
+    }
 }
 
 pub(crate) struct Attributes {
@@ -728,6 +932,9 @@ pub struct Brain {
     job: Handle,
     lifetime: Option<Handle>,
     status: Option<Handle>,
+    reports: Reports,
+    /// Status bytes that came with a report and that their own reader hasn't seen yet.
+    kept: Vec<u8>,
     pub pid: u32,
 }
 
@@ -905,11 +1112,37 @@ impl Brain {
                 job,
                 lifetime: Some(write),
                 status: Some(status_read),
+                reports: Reports::default(),
+                kept: Vec::new(),
                 pid: process.dwProcessId,
             })
         }
     }
-    pub fn bootstrap_bytes(&self) -> Result<(Vec<u8>, bool)> {
+    /// The status bytes without the failure lines, and whether the program has closed the pipe.
+    pub fn bootstrap_bytes(&mut self) -> Result<(Vec<u8>, bool)> {
+        let (bytes, closed) = self.status_bytes()?;
+        let mut rest = std::mem::take(&mut self.kept);
+        rest.extend(self.reports.split(&bytes));
+        if closed {
+            rest.extend(self.reports.unfinished());
+        }
+        Ok((rest, closed))
+    }
+    /// Whether the program has said that the saved messages are open.
+    pub fn opened(&self) -> bool {
+        self.reports.opened
+    }
+    /// The failures that the program has reported since the last call.
+    pub fn reports(&mut self) -> Result<Vec<Report>> {
+        if self.status.is_some() {
+            self.kept = self.bootstrap_bytes()?.0;
+            if self.kept.len() > crate::bootstrap::MAX_TOTAL_BYTES {
+                return Err("bootstrap_bytes_invalid");
+            }
+        }
+        Ok(self.reports.take())
+    }
+    fn status_bytes(&self) -> Result<(Vec<u8>, bool)> {
         let status = self.status.as_ref().ok_or("child_status_closed")?;
         unsafe {
             let mut available = 0;
@@ -973,7 +1206,7 @@ impl Brain {
         quitting: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<u32>> {
         use std::sync::atomic::Ordering;
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = awake_now() + timeout;
         loop {
             if quitting.load(Ordering::SeqCst) {
                 return Ok(None);
@@ -981,7 +1214,7 @@ impl Brain {
             if let Some(code) = self.exit_code()? {
                 return Ok(Some(code));
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(awake_now());
             if remaining.is_zero() {
                 return Ok(None);
             }
@@ -1004,7 +1237,7 @@ impl Brain {
     ) -> Result<bool> {
         use std::sync::atomic::Ordering;
         self.lifetime.take();
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = awake_now() + timeout;
         loop {
             let (bytes, closed) = self.bootstrap_bytes()?;
             receipt.receive(&bytes)?;
@@ -1013,29 +1246,18 @@ impl Brain {
             }
             if let Some(code) = self.exit_code()? {
                 // The child can write its tail between the first read and exit.
-                let (bytes, _) = self.bootstrap_bytes()?;
+                let (mut bytes, _) = self.bootstrap_bytes()?;
+                bytes.extend(self.reports.unfinished());
                 receipt.receive(&bytes)?;
-                let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-                if unsafe {
-                    QueryInformationJobObject(
-                        self.job.0,
-                        JobObjectBasicAccountingInformation,
-                        &mut accounting as *mut _ as _,
-                        size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                        null_mut(),
-                    )
-                } == 0
-                {
-                    return Err("child_inspection_failed");
-                }
+                let drained = self.drained()?;
                 if code != 0 {
                     return Err("servicing_child_exit_failed");
                 }
                 receipt.require_drained()?;
-                if accounting.ActiveProcesses == 0 {
+                if drained {
                     return Ok(true);
                 }
-                if std::time::Instant::now() >= deadline {
+                if awake_now() >= deadline {
                     return Err("servicing_owned_processes_remain");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1044,11 +1266,28 @@ impl Brain {
             if closed && !receipt.confirmed() {
                 receipt.require_drained()?;
             }
-            if std::time::Instant::now() >= deadline {
+            if awake_now() >= deadline {
                 return Err("servicing_child_exit_timeout");
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+    /// Whether the program and every process that it started have ended by themselves.
+    pub fn drained(&self) -> Result<bool> {
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                self.job.0,
+                JobObjectBasicAccountingInformation,
+                &mut accounting as *mut _ as _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err("child_inspection_failed");
+        }
+        Ok(accounting.ActiveProcesses == 0)
     }
     pub fn stop(&mut self) -> bool {
         if matches!(
@@ -1152,6 +1391,102 @@ mod tests {
         let invalid = wide(std::ffi::OsStr::new("OFCA.Servicing.private value"));
         assert!(unsafe { GetPropW(window, invalid.as_ptr()) }.is_null());
     }
+    #[test]
+    fn a_program_on_the_port_gets_the_name_that_task_manager_shows() {
+        let windows = windows_directory().unwrap();
+        let own = Path::new("C:\\Apps\\Brain.exe");
+        let facts = |file: &str, image: Option<&str>, same_user, description: Option<&str>| Facts {
+            pid: 4242,
+            file: Some(file.into()),
+            image: image.map(PathBuf::from),
+            same_user,
+            description: description.map(str::to_owned),
+        };
+        let program = |name: &str| Holder::Program(name.into());
+        for (facts, expected) in [
+            (
+                facts(
+                    "Spotify.exe",
+                    Some("C:\\Apps\\Spotify.exe"),
+                    Some(true),
+                    Some("Spotify"),
+                ),
+                program("Spotify"),
+            ),
+            (
+                facts(
+                    "server.exe",
+                    Some("C:\\Apps\\server.exe"),
+                    Some(true),
+                    Some(" "),
+                ),
+                program("server"),
+            ),
+            (facts("server.exe", None, None, None), program("server")),
+            (
+                facts("Brain.exe", Some("C:\\Other\\Brain.exe"), Some(true), None),
+                Holder::OwnCopy,
+            ),
+            (
+                facts("Brain.exe", Some("C:\\Other\\Brain.exe"), Some(false), None),
+                Holder::OtherAccount,
+            ),
+            (facts("brain.exe", None, None, None), Holder::OtherAccount),
+            (
+                facts(
+                    "x.exe",
+                    Some("C:\\x.exe"),
+                    Some(true),
+                    Some("Conversation Analytics"),
+                ),
+                Holder::OwnCopy,
+            ),
+            (facts("svchost.exe", None, None, None), Holder::Windows),
+        ] {
+            assert_eq!(holder(facts, own, &windows), expected);
+        }
+        let inside = windows.join("System32").join("spoolsv.exe");
+        let service = facts("spoolsv.exe", inside.to_str(), Some(true), Some("Spooler"));
+        assert_eq!(holder(service, own, &windows), Holder::Windows);
+        for (pid, file, expected) in [
+            (4, Some("System"), Holder::Windows),
+            (0, None, Holder::Windows),
+            (4242, None, Holder::Unknown),
+        ] {
+            let facts = Facts {
+                pid,
+                file: file.map(Into::into),
+                image: None,
+                same_user: None,
+                description: None,
+            };
+            assert_eq!(holder(facts, own, &windows), expected);
+        }
+        // The system's own table and files answer for real processes.
+        let notepad = windows.join("System32").join("cmd.exe");
+        assert!(file_description(&notepad).is_some_and(|name| !name.is_empty()));
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(
+            process_file(std::process::id()).as_deref(),
+            current.file_name().unwrap().to_str()
+        );
+    }
+
+    #[test]
+    fn missing_room_counts_this_users_free_space_also_before_the_folder_exists() {
+        let folder = std::env::temp_dir().join("ofca-room-that-does-not-exist");
+        assert_eq!(missing_room(&folder, 1), 0);
+        assert!(missing_room(&folder, u64::MAX) > 1 << 60);
+    }
+
+    #[test]
+    fn the_awake_clock_moves_while_the_computer_is_awake() {
+        let started = awake_now();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let elapsed = awake_now() - started;
+        assert!((40..5000).contains(&elapsed.as_millis()), "{elapsed:?}");
+    }
+
     #[test]
     fn source_checkout_process_has_no_os_package_identity() {
         assert_eq!(package_identity().unwrap(), None);

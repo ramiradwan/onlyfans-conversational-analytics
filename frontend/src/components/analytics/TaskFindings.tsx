@@ -468,7 +468,7 @@ function FindingsSession({ publicationFailure, publicationPending, publicationBu
   const changing = Boolean(result && result.direction !== direction);
   const dialog = useFindingSource(state, store.actions, renewing || state.replacing && !changing);
   // The empty places of earlier results also stay under the card of a failure, so a dialog and the focus can come back to them.
-  const emptied = renewing && !failure || start?.recovery === 'restart' && shownBefore && !result;
+  const emptied = renewing && !failure || Boolean(start) && shownBefore && !result;
   const shown = (result !== null || emptied) && !(failure?.recovery === 'none' && (publicationFailure || state.replacing));
   const task = result && shownTask(result);
   const waiting = !failed && (publicationBuilding || state.status === 'building');

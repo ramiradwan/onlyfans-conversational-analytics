@@ -4,7 +4,7 @@ import agentFrame from '../../shared/fixtures/protocol/v2/agent.state.json';
 import snapshotFrame from '../../shared/fixtures/protocol/v2/state.snapshot.json';
 import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
 
-export type Stores = { inbox: string; findings: string; analytics?: string; retrying?: true; removals?: number; removed_since?: number; removed?: Record<string, number>; steps?: Record<string, string> };
+export type Stores = { inbox: string; findings: string; analytics?: string; removals?: number; removed_since?: number; removed?: Record<string, number>; steps?: Record<string, string> };
 
 /** The requests that a page repeats at every checkpoint, each with the reason. */
 export const checkpointReads: Record<string, string> = {

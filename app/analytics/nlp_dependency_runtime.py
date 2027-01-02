@@ -10,7 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.nlp_findings_store import FindingsStore
+from app.core import failure_report
 from app.core.readiness import look_again
+from app.core.repeats import Repeats
 from app.services.nlp_dependencies import dependency_service, configure_dependency_service
 
 
@@ -81,6 +83,7 @@ class DependencyRuntime:
         self._executor = self._future = self._closing_future = None
         self._stopping = False
         self.failure = None
+        self._repeats = Repeats()
         self._drained = False
 
     def start(self):
@@ -89,14 +92,21 @@ class DependencyRuntime:
             self._task = asyncio.create_task(self._run(), name='nlp-dependency-binding')
 
     async def _run(self):
+        said = self.bound, self.failing
         while not self._stopping:
-            known = self.bound, self.failure
             try:
                 self._future = self._executor.submit(self.bind)
                 await asyncio.shield(asyncio.wrap_future(self._future))
-            except Exception:
+            except Exception as error:
                 self.failure = 'nlp_dependency_unavailable'
-            if known != (self.bound, self.failure):
+                self._repeats.failed()
+                failure_report.report("analytics", "analytics_unavailable", error)
+            else:
+                if self.bound:
+                    self.failure = None
+                    self._repeats.succeeded()
+            if said != (self.bound, self.failing):
+                said = self.bound, self.failing
                 look_again()
             if not self._stopping:
                 await asyncio.sleep(.25)
@@ -162,6 +172,11 @@ class DependencyRuntime:
     def bound(self) -> bool:
         return self._binding is not None and not self._failed and not self._stopping
 
+    @property
+    def failing(self) -> bool:
+        """Whether the binding has failed for long enough to be shown."""
+        return not self.bound and self._repeats.lasts
+
     def bind(self, *, before_start=None, before_clear=None):
         with self._lock:
             if self._stopping:
@@ -174,7 +189,7 @@ class DependencyRuntime:
             if store is None:
                 self.close(0, before_clear=before_clear)
                 return None
-            if store is self._store:
+            if store is self._store and not (self._failed and self._repeats.due):
                 return None if self._failed else self._binding
             if not self.close(0, before_clear=before_clear):
                 return None

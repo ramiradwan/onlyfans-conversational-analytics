@@ -1,7 +1,6 @@
 import { protocolRecovery } from '../../shared-setup/recovery.js';
 import type { ReadFailure, Recovery } from '../utils/failure';
 
-export const quitAndOpen = 'Quit the app from its icon next to the clock, then open it again.';
 export const appError = 'The app ran into an error.';
 const notReady = 'The app wasn’t ready.';
 const messages = { part: 'Messages', failed: 'Messages couldn’t load.', update: 'Messages couldn’t update.' };
@@ -16,6 +15,7 @@ const places = words({
   history: { part: 'Inbox', failed: 'Message history settings couldn’t load.', refused: 'Message history settings aren’t available for this account.' },
   analysisSettings: { part: 'Analytics', failed: 'Analysis settings couldn’t load.', refused: noAnalytics },
   progress: { part: 'Your report', failed: progress, refused: progress },
+  page: { part: '', failed: 'This page couldn’t load.' },
   inbox: { part: 'Inbox', failed: 'Your inbox couldn’t load.' },
   conversations: { part: 'Conversations', failed: 'Conversations couldn’t load.', update: 'Conversations couldn’t update.', refused: 'Conversations aren’t available for this account.' },
   dashboard: { part: 'Your numbers', failed: 'Your numbers couldn’t load.', update: 'Your numbers couldn’t update.', refused: 'Your numbers aren’t available for this account.' },
@@ -37,6 +37,7 @@ const places = words({
 export interface Failure extends Partial<ReadFailure> {
   missing: keyof typeof places;
   recovery: Recovery;
+  raised?: string;
 }
 export const partName = (missing: Failure['missing']) => places[missing].part;
 
@@ -47,9 +48,8 @@ export function readTitle(missing: Failure['missing'], retained = false) {
 
 export const readLabel = (missing: Failure['missing'], retained = false) => readTitle(missing, retained).slice(0, -1);
 
-export function failureWords({ missing, recovery }: Failure, retained = false) {
-  const refused = recovery === 'none' && places[missing].refused;
-  return { title: refused || readTitle(missing, retained), body: recovery === 'restart' ? quitAndOpen : null };
+export function failureTitle({ missing, recovery }: Failure, retained = false) {
+  return recovery === 'none' && places[missing].refused || readTitle(missing, retained);
 }
 
 const causes = {
@@ -59,6 +59,7 @@ const causes = {
   no_answer: 'Loading took too long.',
   app_error: appError,
   answer_unreadable: appError,
+  page_failed: appError,
 };
 /** Why something is missing, and the code for it. Every code comes from this list, except for the number of an HTTP status. */
 export function causeOf(answer: string | null | undefined): { code: string; cause: string } {
@@ -66,23 +67,20 @@ export function causeOf(answer: string | null | undefined): { code: string; caus
   if (answer === 'no_connection') return named(answer);
   if (answer === null) return named('no_answer');
   if (answer === 'unreadable') return named('answer_unreadable');
+  if (answer === 'page_failed') return named(answer);
   if (answer === 'starting' || answer?.endsWith('_building')) return named('app_starting');
   if (answer && /^(429|503)$|_(unavailable|backpressure|cancelled|closed|changed)$/.test(answer)) return named('app_busy');
-  if (answer && (Object.hasOwn(protocolRecovery, answer) || answer === 'projection_failed' || answer === 'projection_damaged')) {
+  if (answer && (Object.hasOwn(protocolRecovery, answer) || answer === 'projection_failed')) {
     return { code: answer, cause: causes.app_error };
   }
   const status = answer && /^\d{3}$/.test(answer);
   return { code: !answer ? 'app_error' : status ? `app_error_${answer}` : 'unknown', cause: causes.app_error };
 }
 
-/** What stands in the place of results while they can't be read: a line while the app starts, or why it didn't. */
+/** What stands in the place of results while they can't be read: a line while the app starts, or what couldn't load. */
 export type Startup = string | Failure;
 export const asFailure = (startup: Startup | null) => typeof startup === 'string' ? null : startup;
-export function startupText(startup: Startup) {
-  if (typeof startup === 'string') return startup;
-  const { title, body } = failureWords(startup);
-  return body ? `${title} ${body}` : title;
-}
+export const startupText = (startup: Startup) => typeof startup === 'string' ? startup : failureTitle(startup);
 
 const startingAnalytics = 'Getting your analytics ready…';
 const startingInbox = 'Opening your inbox…';
@@ -90,7 +88,7 @@ export const startingLine = {
   inbox: startingInbox, conversations: startingInbox, dashboard: startingInbox,
   analytics: startingAnalytics, topics: startingAnalytics, questions: startingAnalytics, report: 'Getting your report ready…',
 };
-export const closedInbox: Failure = { missing: 'inbox', recovery: 'restart' };
+export const closedInbox: Failure = { missing: 'inbox', recovery: 'repeats' };
 
 // The words for the startup work that the service names. A step without words keeps the line above.
 const steps: Record<string, string> = {

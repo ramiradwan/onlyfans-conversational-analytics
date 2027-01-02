@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.activation import require_activated_runtime
 from app.bootstrap import transport_manager
+from app.core import failure_report
 from app.api.security import (
     get_authenticated_runtime_policy,
     require_creator,
@@ -189,6 +190,8 @@ async def _finish_deletion(
         reconcile_findings=reconcile_findings_erasure,
         maintain_reports=lambda account: request_report_maintenance(account, loop=loop),
     )
+    if operation_id is not None:
+        failure_report.remove_record()
     operation = (await service.finish(account_id, operation_id)).operation
     if operation is None and operation_id is not None:
         raise RuntimeError("managed deletion operation disappeared")

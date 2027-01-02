@@ -173,7 +173,7 @@ fn private_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_directory(path: &Path) -> Result<()> {
+pub(crate) fn create_directory(path: &Path) -> Result<()> {
     policy::safe_data_path(path)?;
     if !path.exists() {
         let security = PrivateSecurity::new()?;

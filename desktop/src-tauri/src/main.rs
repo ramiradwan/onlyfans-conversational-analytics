@@ -24,6 +24,9 @@ mod policy;
 #[cfg(windows)]
 mod prerequisite;
 #[cfg(windows)]
+mod record;
+mod recovery;
+#[cfg(windows)]
 mod servicing;
 mod servicing_feed;
 #[cfg(windows)]
@@ -55,12 +58,25 @@ mod support_channels_tests {
         let projection = r#"{"telegram":"https://chat.example.com/help"}"#;
         let script = initialization_script(projection);
         assert!(script.contains(projection));
-        assert!(script.contains("/data-recovery.html"));
         assert!(script.contains("/unavailable.html"));
         assert!(!script.contains("clipboard"));
         assert!(!script.contains("invoke"));
         let expected = std::env::var("OFCA_TEST_SUPPORT_CHANNELS").unwrap_or_else(|_| "{}".into());
         assert_eq!(COMPILED_CHANNELS, expected);
+    }
+
+    #[test]
+    fn support_channels_opens_only_a_configured_https_address_by_its_name() {
+        use super::support_channels::address;
+        let projection =
+            r#"{"telegram":"https://chat.example.com/help","tiktok":"http://video.example.com/"}"#;
+        assert_eq!(
+            address(projection, "telegram").as_deref(),
+            Some("https://chat.example.com/help")
+        );
+        for channel in ["tiktok", "whatsapp", "https://chat.example.com/help", ""] {
+            assert_eq!(address(projection, channel), None, "{channel}");
+        }
     }
 
     #[cfg(windows)]
@@ -327,10 +343,12 @@ fn main() {
     let (executable, image, data, names, _ownership, release) = match preparation {
         Ok(value) => value,
         Err(reason) => {
-            prerequisite::show_failure(reason);
+            prerequisite::show_failure(reason, deployment::Newest::Unknown, std::ptr::null_mut());
             return;
         }
     };
+    let newest = deployment::Newest::of(release.as_ref());
+    let show_failure = |reason| prerequisite::show_failure(reason, newest, std::ptr::null_mut());
     match _ownership.continue_startup(
         &names,
         &executable,
@@ -340,7 +358,7 @@ fn main() {
         Ok(true) => (),
         Ok(false) => return,
         Err(reason) => {
-            prerequisite::show_failure(reason);
+            show_failure(reason);
             return;
         }
     }
@@ -354,7 +372,7 @@ fn main() {
     });
     if let Err(reason) = startup {
         if servicing_session.is_none() {
-            prerequisite::show_failure(reason);
+            show_failure(reason);
         }
         return;
     }
@@ -370,29 +388,37 @@ fn main() {
         Ok(true) => (),
         Ok(false) => return,
         Err(reason) => {
-            prerequisite::show_failure(reason);
+            show_failure(reason);
             return;
         }
     }
     let image = match image.canonicalize() {
         Ok(image) => image,
         Err(_) => {
-            prerequisite::show_failure("invalid_installation");
+            show_failure("invalid_installation");
             return;
         }
     };
     // Resolve presentation before creating the native window or WebView.
     let appearance = appearance::Appearance::read(&data);
     let startup_appearance = appearance.mode();
+    // The version that Windows shows. A development build has no package.
+    let version = windows::package_identity().ok().flatten().map_or_else(
+        || env!("CARGO_PKG_VERSION").into(),
+        |package| package.version,
+    );
+    let record = record::Record::open(&data, &version, std::time::SystemTime::now());
     let (sender, receiver) = mpsc::sync_channel(8);
     let state = Arc::new(host::Host {
         admitted: AtomicBool::new(false),
-        retained_recovery: AtomicBool::new(false),
         unlock_pending: AtomicBool::new(unlock_pending),
         stopped: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         update_check_active: AtomicBool::new(false),
         start_phase: std::sync::Mutex::new(("starting", false)),
+        failure: std::sync::Mutex::new(None),
+        record: std::sync::Mutex::new(record),
+        return_to: std::sync::Mutex::new(None),
         servicing_cancel: std::sync::Mutex::new(None),
         engine_acquisition: engine_acquisition::Owner::new(data.clone()),
         release,
@@ -416,7 +442,7 @@ fn main() {
                             activation.unlock_pending.store(true, Ordering::SeqCst);
                             if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
                                 if let Ok(document) = window.url() {
-                                    activation.present_unlock(&window, &document);
+                                    activation.present_destination(&window, &document);
                                 }
                             }
                         }
@@ -448,7 +474,7 @@ fn main() {
         ])
         .setup(move |app| {
             let navigation = setup.clone();
-            let unlock = setup.clone();
+            let loaded = setup.clone();
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("Conversation Analytics")
@@ -468,16 +494,12 @@ fn main() {
                     .devtools(false)
                     .disable_drag_drop_handler()
                     .on_navigation(move |url| {
-                        policy::startup_navigation(
-                            url,
-                            navigation.admitted.load(Ordering::SeqCst),
-                            navigation.retained_recovery.load(Ordering::SeqCst),
-                        )
+                        policy::startup_navigation(url, navigation.admitted.load(Ordering::SeqCst))
                     })
                     .on_page_load(move |window, page| {
                         if page.event() == tauri::webview::PageLoadEvent::Finished {
-                            unlock.present_unlock(&window, page.url());
-                            host::refresh_start_phase(tauri::Manager::app_handle(&window), &unlock);
+                            loaded.present_destination(&window, page.url());
+                            host::refresh_start_phase(tauri::Manager::app_handle(&window), &loaded);
                         }
                     })
                     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
@@ -500,7 +522,7 @@ fn main() {
                 }
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = frame::close_main(&close, &close_state, close.url().ok().as_ref());
+                    let _ = frame::close_main(&close, &close_state);
                 }
             });
             let open = MenuItem::with_id(

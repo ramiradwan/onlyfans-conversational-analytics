@@ -265,6 +265,7 @@
     "tests/test_evidence_context.py": 8,
     "tests/test_exclusive_resource.py": 8,
     "tests/test_extension_storage.py": 2,
+    "tests/test_failure_report.py": 7,
     "tests/test_final_visibility_runtime.py": 1,
     "tests/test_findings_capacity.py": 8,
     "tests/test_findings_erasure.py": 7,
@@ -383,6 +384,7 @@
     "tests/test_onboarding_owner_effects.py": 2,
     "tests/test_onboarding_progress_reporting.py": 5,
     "tests/test_onboarding_proof_budget.py": 1,
+    "tests/test_opening_repeats.py": 7,
     "tests/test_optional_engine_packaging.py": 7,
     "tests/test_optional_msix.py": 4,
     "tests/test_packaged_boot_dispatch.py": 8,
@@ -681,21 +683,22 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "9991d659d281864b593d10bf6b237fffeae1a840e4eafab1f5435afbae7686c3",
+    "inventory_sha256": "55efa71d2901d157c9fd8c611220e3251796ddd56a95bafb43fb7d786b542885",
     "changes": {
       "full": {
         "added": [
-          "tests/test_accepted_records.py"
+          "tests/test_failure_report.py",
+          "tests/test_opening_repeats.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 1296,
           "2": 2872,
           "3": 4564,
-          "4": 2156,
-          "5": 1231,
+          "4": 2179,
+          "5": 1234,
           "6": 1353,
-          "7": 1026,
+          "7": 1065,
           "8": 1440
         }
       },
@@ -705,7 +708,7 @@
         "modeled_load": {
           "1": 552,
           "2": 500,
-          "3": 554,
+          "3": 555,
           "4": 659,
           "5": 676,
           "6": 643

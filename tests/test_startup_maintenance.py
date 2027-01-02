@@ -17,6 +17,7 @@ from app.core.startup_maintenance import StartupRefused, inspect_retained_state
 from app.persistence.database import AuthSQLite
 from app.security import local_data_key
 from tests.kept_connections import connections_kept
+from tests.simulated_time import SimulatedTime
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat, pytest.mark.serial]
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,7 +196,7 @@ def test_missing_original_master_is_recovery_and_never_calls_creation(tmp_path, 
         pytest.fail("retained-state inspection invoked key creation or ACL repair")
     monkeypatch.setattr(local_data_key, "_load_or_create_master_key", forbidden)
     monkeypatch.setattr(local_data_key, "apply_private_file_security", forbidden)
-    with pytest.raises(StartupRefused, match="retained_state_unavailable"):
+    with pytest.raises(StartupRefused, match="retained_state_unreadable"):
         inspect_retained_state(tmp_path)
     assert snapshot(tmp_path) == before
 
@@ -265,10 +266,10 @@ def test_owned_startup_admits_retained_schemas_before_graph_or_listener(tmp_path
             connection.execute("UPDATE schema_migrations SET checksum = 'changed' WHERE version = 1")
 
     events = []
-    statuses = []
+    statuses, reports = [], []
     status = SimpleNamespace(
         cancelled=lambda: False, maintenance_phase=lambda phase: events.append(phase),
-        emit=lambda *frame: statuses.append(frame), heartbeats=nullcontext, phase=None,
+        emit=lambda *frame: statuses.append(frame), heartbeats=nullcontext, phase=None, failure=reports.append,
     )
 
     @contextmanager
@@ -311,7 +312,7 @@ def test_owned_startup_admits_retained_schemas_before_graph_or_listener(tmp_path
         if incompatible:
             with pytest.raises(StartupRefused):
                 packaged_entry.run_brain()
-            assert statuses == [("recovery-required", "maintenance")]
+            assert len(reports) == 1 and b'"ends":true' in reports[0]
             assert "graph" not in events and "server-stub" not in events
         else:
             assert packaged_entry.run_brain() == 0
@@ -480,7 +481,7 @@ def test_packaged_checks_overlap_application_import_and_finish_before_open(tmp_p
         _owner(store)(path)
     state = startup_maintenance.RetainedState(tmp_path, "configured", tuple(path.name for path in paths))
     status = SimpleNamespace(cancelled=lambda: False, maintenance_phase=lambda phase: None,
-                             emit=lambda *frame: None, heartbeats=nullcontext, phase=None)
+                             emit=lambda *frame: None, heartbeats=nullcontext, phase=None, failure=None)
     monkeypatch.setattr(bootstrap_status, "bootstrap_status", lambda _: nullcontext(status))
     monkeypatch.setattr(process_lifetime, "parent_lifetime", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership", lambda: state)
@@ -745,7 +746,8 @@ def test_auth_wal_validated_once_for_each_start(tmp_path, monkeypatch, live, mai
         assert statements == _pair(path) * 2
 
 
-def test_desktop_auth_damage_requests_recovery(tmp_path, monkeypatch):
+def test_desktop_auth_damage_names_the_failure_that_ends_the_program(tmp_path, monkeypatch):
+    import json
     from app.core import bootstrap_status, process_lifetime, startup_maintenance
     from app.core.config import settings
     from app.onboarding import timing
@@ -761,9 +763,10 @@ def test_desktop_auth_damage_requests_recovery(tmp_path, monkeypatch):
         connection.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
         connection.execute("CREATE TABLE child(id INTEGER REFERENCES parent)")
         connection.execute("INSERT INTO child VALUES(1)")
-    frames = []
+    frames, told = [], []
     status = SimpleNamespace(emit=lambda *args: frames.append(args), maintenance_phase=lambda phase: None,
-                             heartbeats=nullcontext, cancelled=lambda: False)
+                             heartbeats=nullcontext, cancelled=lambda: False,
+                             failure=lambda line: told.append(json.loads(line)))
     state = startup_maintenance.RetainedState(tmp_path, "configured", (path.name,))
     monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership", lambda: state)
     monkeypatch.setattr(startup_maintenance, "_validate_configuration", lambda root: None)
@@ -773,7 +776,8 @@ def test_desktop_auth_damage_requests_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(process_lifetime, "parent_lifetime", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(bootstrap_status, "bootstrap_status", lambda stopped: nullcontext(status))
     assert packaged_entry.main(("--brain",)) == 78
-    assert frames == [("recovery-required", "maintenance")]
+    assert frames == []
+    assert [(report["part"], report["ends"]) for report in told] == [("start", True)]
 
 
 def _observe_restored_open(monkeypatch, database, events, *, fault):
@@ -828,7 +832,6 @@ def _observe_identity(monkeypatch, path, events):
 @pytest.mark.parametrize("case", ["canonical", "analytics", "canonical_fault", "analytics_fault", "valid_edit", "broken_edit"])
 async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     import asyncio
-    from threading import Event
     from unittest.mock import AsyncMock
     from starlette.datastructures import State
     from starlette.responses import Response
@@ -900,13 +903,15 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     if restored is not None:
         _observe_restored_open(monkeypatch, restored, events, fault=fault)
     try:
-        await asyncio.wait_for(main._start_durable_history(Event()), timeout=30)
+        await asyncio.wait_for(main._start_durable_history(SimulatedTime(monkeypatch)), timeout=30)
         if restored is not None:
             path = restored.path
             sequence = _pair(path) + [(path, "wal")] + _pair(path)
             if not fault:
                 sequence.append((path, "reader"))
-            assert [event for event in events if event[0] == path] == sequence
+            # A file that fails its check is checked again.
+            checked = [event for event in events if event[0] == path]
+            assert (checked[:len(sequence)] if fault else checked) == sequence
             if fault:
                 inbox = "unavailable" if restored is canonical else "ready"
                 assert await main.startup_readiness(request, Response(), policy) == {
@@ -921,7 +926,8 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
         assert analytics.path.stat().st_ino == original
         assert not list(tmp_path.glob(".*.quarantine*"))
         if case.endswith("_edit"):
-            assert [e for e in events if e[0] == analytics.path] == _pair(analytics.path) * 2
+            checked = [event for event in events if event[0] == analytics.path]
+            assert (checked if expected == "ready" else checked[:4]) == _pair(analytics.path) * 2
         main.bridge_store.require("fixture").projection.window_snapshot("fixture")
         if expected == "ready":
             main.analytics_source.require("fixture")
@@ -929,7 +935,7 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
         else:
             with pytest.raises(StoreUnavailable):
                 main.analytics_source.require("fixture")
-            assert projections.initial_validation_failed and projections.database is None
+            assert projections.database is None
     finally:
         projections.close()
 
@@ -1366,7 +1372,7 @@ def test_packaged_entry_records_only_a_drained_shutdown(tmp_path, monkeypatch, d
         _owner(store)(path)
     state = startup_maintenance.RetainedState(tmp_path, "configured", tuple(path.name for path in paths))
     status = SimpleNamespace(cancelled=lambda: False, maintenance_phase=lambda phase: None,
-                             emit=lambda *frame: None, heartbeats=nullcontext, phase=None)
+                             emit=lambda *frame: None, heartbeats=nullcontext, phase=None, failure=None)
     monkeypatch.setattr(bootstrap_status, "bootstrap_status", lambda _: nullcontext(status))
     monkeypatch.setattr(process_lifetime, "parent_lifetime", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(startup_maintenance, "acquire_runtime_ownership", lambda: state)

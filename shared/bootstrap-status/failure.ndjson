@@ -1,0 +1,1 @@
+{"schema":"ofca-failure/v1","part":"inbox","code":"inbox_damaged","error":"ProjectionDamaged","module":"app.transport.manager","line":1158,"count":1,"ref":"4f2a9c01","ends":true,"needs":0}
